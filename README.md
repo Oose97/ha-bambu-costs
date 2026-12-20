@@ -158,8 +158,9 @@ Go to [Data on disk](docs/data.md) for more details.
 
 Go to [Releasing](docs/releasing.md) for more details.
 
-- The version lives in `manifest.json`; a release is cut automatically once Validate
-  passes on `main`.
+- The version lives in `manifest.json`. Every merge that passes Validate on `main` is
+  published as a pre-release, `vX.Y.Z-beta.N`, numbered by itself; the release proper
+  is cut by running the Release workflow by hand.
 
 ## Automations
 
