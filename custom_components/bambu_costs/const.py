@@ -97,6 +97,12 @@ SLOT_SEPARATOR: Final = "|"
 # source — an external spool — rather than as rounding noise.
 EXTERNAL_TOLERANCE_G: Final = 0.1
 
+# What the printer integration calls its external spool holders among the
+# print_weight attributes. Unlike a tray's, a holder's figure is not a share:
+# while a holder is the active one it carries the WHOLE job's weight and the
+# tray list is hidden. A dual-hotend printer has two holders, one per hotend.
+EXTERNAL_SPOOL_ATTRIBUTES: Final = ("External Spool", "External Spool 2")
+
 # ── services ─────────────────────────────────────────────────────────────────
 SERVICE_WRITE_TAGS: Final = "write_tags"
 SERVICE_WRITE_JOBS: Final = "write_jobs"

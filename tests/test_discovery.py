@@ -5,6 +5,7 @@ import pytest
 pytest.importorskip("homeassistant")
 
 from custom_components.bambu_costs.discovery import (
+    _complete_slots,
     _parse_attribute,
     _root_device,
     _short_label,
@@ -86,6 +87,33 @@ def test_idle_discovery_derives_slots_from_ams_device_names():
     ]
     assert unpaired == ["sensor.p_external_spool"], \
         "the external spool has no per-slot attribute; it stays a remainder"
+
+
+def test_trays_the_attributes_did_not_name_are_filled_in_from_the_devices():
+    """The attributes list only what the current job draws from — and with an
+    external spool holder active, on a dual-hotend printer, no tray at all."""
+    derived = [
+        "AMS 1 Tray 1|A1|sensor.tray_1",
+        "AMS 1 Tray 2|A2|sensor.tray_2",
+        "AMS HT 1|HT1|sensor.tray_ht",
+    ]
+    trays = ["sensor.tray_1", "sensor.tray_2", "sensor.tray_ht"]
+
+    lines, unpaired = _complete_slots(["External Spool 2|External Spool 2"], trays, derived)
+    assert lines == ["External Spool 2|External Spool 2", *derived]
+    assert unpaired == []
+
+    # Mid-print on the AMS: what was read verbatim stands, the rest is added.
+    read = ["AMS 1 Tray 1|A1|sensor.tray_1"]
+    lines, unpaired = _complete_slots(read, ["sensor.tray_2", "sensor.tray_ht"], derived)
+    assert lines == [read[0], derived[1], derived[2]]
+    assert unpaired == []
+
+    # A line read without its tray is not doubled by its derivation, and the
+    # tray stays listed as unpaired for the form to show.
+    lines, unpaired = _complete_slots(["AMS 1 Tray 1|A1"], trays, derived)
+    assert lines == ["AMS 1 Tray 1|A1", derived[1], derived[2]]
+    assert unpaired == ["sensor.tray_1"]
 
 
 @pytest.mark.parametrize(

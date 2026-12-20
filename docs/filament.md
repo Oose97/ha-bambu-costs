@@ -105,6 +105,39 @@ printer switched off keeps the last answer, so the chip survives a power-down, a
 that answer is carried across a restart too. Without the sensor, the chip simply
 follows the declaration.
 
+## Dual-hotend printers
+
+The print weight sensor reports a job's filament in one of two shapes. Normally it
+lists every AMS tray the job draws from. But while an **external spool holder** is the
+active one, it hides that list and reports a single figure instead — `External Spool`
+or `External Spool 2`, carrying the *whole* job's weight.
+
+On a single-nozzle printer a job is one shape or the other. On a dual-hotend printer,
+with an external spool on one hotend and the AMS on the other, the report flips between
+the two every time the hotend changes — so a reading taken at any one moment, the
+finish included, misses whatever the other hotend printed.
+
+The breakdown therefore reads the two shapes as halves of one picture:
+
+- The tray list, when shown, is complete in itself and is remembered for the job.
+- While a holder hides it, the remembered list stands in. The holder's share is never
+  the whole-job figure it reports but **what the trays leave of the total**.
+- If the holder is one of your slots (`External Spool 2|Ext 2`), that slot keeps the
+  remainder for the rest of the job, whichever hotend is printing. If it is not, the
+  remainder is the `External` row described above.
+
+A job that opens on the holder shows as all-external until the printer first reports
+the trays; from then on the split is right, and the logged row is the whole job
+whichever hotend ends it. The same memory covers the live dots in the tags card, so a
+tray keeps its mark while the other hotend prints.
+
+Two limits come from what the printer reports, not from the breakdown. A job fed from
+**both** external holders gives no way to tell their shares apart — the total is right,
+and it goes to the holder active at that moment. And a remembered list is only trusted
+for the same job name and total, and only while it leaves something for the holder —
+so the same file printed again from the external spool alone is not split like its
+last run.
+
 ## The spool id learns itself
 
 Loading a spool is the one moment two identifiers are visible side by side: the RFID
@@ -193,7 +226,8 @@ the attributes disappear while the job name and total weight still match that sn
 the remembered split is used and the breakdown carries `restored: true`.
 
 It is deliberately conservative. A different job name or a changed total rejects the
-snapshot, live attributes always win over it, an External-only result is never
+snapshot, live attributes always win over it — an external holder reporting counts as
+live, see [dual-hotend printers](#dual-hotend-printers) — an External-only result is never
 remembered as good, and the snapshot is dropped the moment a new print starts so it can
 never be applied to different filament. Prices are kept as they were rather than
 re-resolved — the tray sensors lose their `tag_uid` in the same restart, so recomputing

@@ -860,6 +860,120 @@ def test_external_row_is_named_and_priced_from_the_declared_spool():
     assert row["price"] == c.value("default_filament_price")
 
 
+# ── a dual-hotend job: the printer's report flips with the hotend ────────────
+_TRAYS = {"AMS 1 Tray 1": 11.62, "AMS 1 Tray 3": 13.18}
+_HOLDER = {"External Spool 2": 126.26}
+
+
+def _dual_hotend(holder_slot=False):
+    """An external spool on one hotend, the AMS on the other: 126.26 g in all,
+    24.80 g of it from two trays. ``show`` sets what the print-weight sensor's
+    attributes read at that moment — the tray list while the AMS hotend
+    prints, the holder alone (carrying the whole job) while the other does."""
+    from custom_components.bambu_costs.coordinator import SlotDef
+
+    c = make()
+    c.slots = [SlotDef("AMS 1 Tray 1", "A1"), SlotDef("AMS 1 Tray 3", "A3")]
+    if holder_slot:
+        c.slots.append(SlotDef("External Spool 2", "Ext 2"))
+    c.data = {"tags": []}
+    c.tray_info = lambda slot: {}
+    report = {}
+    c._attrs = lambda key: dict(report)
+    c._state = lambda key: "126.26" if key == "print_weight" else "Job"
+
+    def show(attributes):
+        report.clear()
+        report.update(attributes)
+
+    return c, show
+
+
+def _split(c, **kwargs):
+    return [(row["label"], round(row["weight"], 2)) for row in c.breakdown(**kwargs)["slots"]]
+
+
+def test_a_dual_hotend_job_keeps_both_hotends_filament():
+    c, show = _dual_hotend()
+    whole = [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+
+    show(_TRAYS)
+    assert _split(c) == whole
+    show(_HOLDER)
+    assert _split(c) == whole, "the trays are still part of the job"
+    result = c.breakdown()
+    assert result["restored"] is False, "read live, not replayed from the snapshot"
+    assert result["weight"] == pytest.approx(126.26)
+    show(_TRAYS)
+    assert _split(c) == whole
+
+    # And when the attributes vanish altogether — a restart — the snapshot
+    # that stands in is the whole job, not one hotend's half of it.
+    show({})
+    assert c.breakdown()["restored"] is True
+    assert _split(c) == whole
+
+
+def test_a_job_that_opens_on_the_holder_is_split_once_the_trays_report():
+    c, show = _dual_hotend()
+    show(_HOLDER)
+    assert _split(c) == [("External", 126.26)], "nothing else is known yet"
+    show(_TRAYS)
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+    show(_HOLDER)
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+
+
+def test_a_holder_that_is_a_slot_takes_what_the_trays_leave():
+    c, show = _dual_hotend(holder_slot=True)
+    show(_TRAYS)
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)], \
+        "no holder shown yet: the remainder is anonymous"
+
+    whole = [("A1", 11.62), ("A3", 13.18), ("Ext 2", 101.46)]
+    show(_HOLDER)
+    assert _split(c) == whole, "its share, never the whole job it reports"
+    show(_TRAYS)
+    assert _split(c) == whole, "the row does not change hands with the hotend"
+
+    # Opening on the holder: all of it, until the trays say otherwise.
+    c, show = _dual_hotend(holder_slot=True)
+    show(_HOLDER)
+    assert _split(c) == [("Ext 2", 126.26)]
+    show(_TRAYS)
+    assert _split(c) == whole
+
+
+def test_a_remembered_list_that_leaves_the_holder_nothing_is_another_runs():
+    """The same file printed again, this time from the external spool alone:
+    name and total match the last run, but its tray list cannot be this
+    run's — the holder is feeding the job, so something must be left for it."""
+    c, show = _dual_hotend()
+    show({"AMS 1 Tray 1": 126.26})
+    assert _split(c) == [("A1", 126.26)]
+    show({"External Spool": 126.26})
+    assert _split(c) == [("External", 126.26)]
+
+
+def test_reading_the_split_does_not_remember_it():
+    c, show = _dual_hotend()
+    show(_TRAYS)
+    assert len(_split(c, remember=False)) == 3
+    show(_HOLDER)
+    assert _split(c, remember=False) == [("External", 126.26)]
+
+
+def test_trays_keep_their_mark_while_the_other_hotend_prints():
+    c, show = _dual_hotend(holder_slot=True)
+    c._saw_print_start = True
+    show(_TRAYS)
+    c.breakdown()
+    assert c.printing_slots() == ["A1", "A3"]
+    show(_HOLDER)
+    c.breakdown()
+    assert c.printing_slots() == ["A1", "A3", "Ext 2"]
+
+
 def test_job_row_names_each_material_once():
     c = make()
     slots = [

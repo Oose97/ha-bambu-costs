@@ -32,6 +32,7 @@ from .const import (
     CONF_SLOTS,
     CONF_START_TIME,
     CONF_TASK_NAME,
+    SLOT_SEPARATOR,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -128,12 +129,15 @@ def discover(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
         key=lambda e: e.entity_id,
     )
     slots, unpaired = _pair_slots(hass, found.get(CONF_PRINT_WEIGHT), trays, devices)
+    derived, underived = _slots_from_devices(trays, devices)
     if not slots:
         # An idle printer (or one straight after a restart) reports no
         # per-slot attributes at all, which used to leave the slot list
         # empty until a print ran. The AMS devices themselves know enough
         # to derive the names instead — only as a pre-fill, shown for review.
-        slots, unpaired = _slots_from_devices(trays, devices)
+        slots, unpaired = derived, underived
+    else:
+        slots, unpaired = _complete_slots(slots, unpaired, derived)
     if slots:
         found[CONF_SLOTS] = slots
 
@@ -206,6 +210,34 @@ def _pair_slots(
         for a in sorted(attributes)
     ]
     return lines, [eid for eid, _i, _t in candidates if eid not in used]
+
+
+def _complete_slots(
+    lines: list[str], unpaired: list[str], derived: list[str]
+) -> tuple[list[str], list[str]]:
+    """Add the device-derived lines for the trays the attributes did not name.
+
+    The attributes only ever list what the current job draws from — and
+    while an external spool holder is the active one they list no tray at
+    all, which on a dual-hotend printer is half of every mixed print. A slot
+    list built from such a moment had the holder and none of the AMS.
+
+    What was read off the attributes stays the authority: a derived line is
+    added only for a tray none of those lines claimed, under an attribute
+    none of them carries, so nothing read verbatim is ever overridden.
+    """
+    named = {line.split(SLOT_SEPARATOR)[0].strip() for line in lines}
+    free = set(unpaired)
+    added: list[str] = []
+    for line in derived:
+        parts = [p.strip() for p in line.split(SLOT_SEPARATOR)]
+        tray = parts[2] if len(parts) > 2 else ""
+        if parts[0] in named or tray not in free:
+            continue
+        added.append(line)
+        named.add(parts[0])
+        free.discard(tray)
+    return lines + added, [tray for tray in unpaired if tray in free]
 
 
 def _slots_from_devices(

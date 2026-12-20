@@ -64,6 +64,12 @@ AMS HT 1|HT|sensor.printer_ams_ht_tray_1
 
 Leave the list empty if you do not use an AMS; everything is then priced at the default.
 
+Discovery reads the names off the print weight sensor, which only lists what the
+current job draws from — so the trays it did not name are filled in from the AMS
+devices themselves. An external spool holder (`External Spool`, `External Spool 2`) can
+be a line too: on a [dual-hotend printer](filament.md#dual-hotend-printers) that gives
+each holder its own row and its own price number.
+
 ![The slots and rates step: one line per filament source, the energy and power sensors below](images/setup_3_1.jpg)
 
 The same step carries the rates and the display options — the electricity price sensor
