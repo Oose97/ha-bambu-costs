@@ -13,7 +13,7 @@ are possible shapes in one install.
 | `sensor.<name>_filament_breakdown` | Cost of the job on the printer now. The `slots` attribute has the unrounded per-slot rows. |
 | `sensor.<name>_session_filament_cost` | The same figure rounded for display. |
 | `sensor.<name>_session_power_cost` | What the print on the printer has cost in electricity so far — live while it runs, the finished print's figure until the next one starts. |
-| `sensor.<name>_tag_library` | Your filament tag library. State is the row count; `data` holds the rows. |
+| `sensor.<name>_tag_library` | Your filament tag library. State is the row count; `data` holds the rows. On a dual-nozzle printer `holders` lists the two external holders: the spool declared on each, and whether the printer reports one there. |
 | `sensor.<name>_spools` | Distinct spools in the library — a paired spool's two rows count as one, however the pairing is recorded. |
 | `sensor.<name>_active_spools` | The same count without the disabled spools. A pair with one side still enabled counts as active. |
 | `sensor.<name>_cost_rate` | What the machine is costing per hour right now — power × price. |
@@ -29,6 +29,9 @@ Plain writable numbers. Set them by hand in the UI or from an automation with
 
 - `number.<name>_default_filament_price` — fallback price per kg
 - `number.<name>_<slot>_filament_price` — one per configured slot
+- `number.<name>_ext_l_filament_price` — the left external holder's price, on a
+  [dual-nozzle printer](filament.md#dual-hotend-printers) only; the right holder's is
+  the default price
 - `number.<name>_electricity_price` — per kWh, the fallback when no price sensor is set
 - `number.<name>_last_print_cost`, `_last_print_filament_cost`, `_last_print_power_cost`
 - `number.<name>_total_filament_used`, `_total_cost` — lifetime running totals
@@ -74,7 +77,7 @@ Plain writable numbers. Set them by hand in the UI or from an automation with
 | `bambu_costs.write_jobs` | Applies edited log rows, matched into the file by the timestamp they were loaded with; a row carrying `delete: true` is removed instead. Previous file kept as `jobs.csv.bak`. |
 | `bambu_costs.write_tags` | Replaces the tag library. Previous file kept as `tags.csv.bak`. |
 | `bambu_costs.set_tag_price` | Updates the price on every tag with a given RFID serial. |
-| `bambu_costs.set_external_spool` | Declares the library spool (by RFID serial) sitting on the external holder: every job's External row is then priced and named from it, and the default price follows its library price. An empty serial clears the declaration. |
+| `bambu_costs.set_external_spool` | Declares the library spool (by RFID serial) sitting on the external holder: every job's External row is then priced and named from it, and the default price follows its library price. An empty serial clears the declaration. On a [dual-nozzle printer](filament.md#dual-hotend-printers) `holder` names which of the two holders is meant: `1` the right hotend's (the default), `2` the left one's. |
 | `bambu_costs.refresh` | Re-reads the CSVs from disk. |
 | `bambu_costs.sync_slot_prices` | Copies the loaded spool's tag price into each slot's price number. |
 

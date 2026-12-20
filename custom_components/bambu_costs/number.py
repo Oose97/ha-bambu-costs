@@ -22,6 +22,7 @@ from .const import (
     SLOT_PRICE_PREFIX,
 )
 from .coordinator import BambuCostsCoordinator
+from .dual_nozzle import HOLDERS
 
 # Settings the user configures, as opposed to running totals the integration
 # maintains. Only affects where HA files them in the UI.
@@ -54,6 +55,23 @@ async def async_setup_entry(
         )
         for slot in coordinator.slots
     )
+
+    if coordinator.dual_nozzle:
+        # The second external holder's price. The first one's is the default
+        # filament price, as it is on a printer with a single holder.
+        holder = HOLDERS[1]
+        entities.append(
+            BambuCostsNumber(
+                coordinator,
+                holder.price_key,
+                f"{holder.label} filament price",
+                "{currency}/kg",
+                0,
+                1000,
+                0.01,
+                config=True,
+            )
+        )
 
     async_add_entities(entities)
 

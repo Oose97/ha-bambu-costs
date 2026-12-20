@@ -860,12 +860,16 @@ def test_external_row_is_named_and_priced_from_the_declared_spool():
     assert row["price"] == c.value("default_filament_price")
 
 
-# ── a dual-hotend job: the printer's report flips with the hotend ────────────
+# ── a dual-hotend printer: everything here runs behind the dual-nozzle flag ──
 _TRAYS = {"AMS 1 Tray 1": 11.62, "AMS 1 Tray 3": 13.18}
 _HOLDER = {"External Spool 2": 126.26}
+_DUAL_CODE = (
+    "_reconciled", "_holder_row", "_job_holder", "_sync_holder_prices",
+    "holders_report", "dual_state", "restore_dual_state", "observe_second_holder",
+)
 
 
-def _dual_hotend(holder_slot=False):
+def _dual_hotend(dual=True, holder_slot=False):
     """An external spool on one hotend, the AMS on the other: 126.26 g in all,
     24.80 g of it from two trays. ``show`` sets what the print-weight sensor's
     attributes read at that moment — the tray list while the AMS hotend
@@ -873,6 +877,7 @@ def _dual_hotend(holder_slot=False):
     from custom_components.bambu_costs.coordinator import SlotDef
 
     c = make()
+    c.entry.options = {"dual_nozzle": True} if dual else {}
     c.slots = [SlotDef("AMS 1 Tray 1", "A1"), SlotDef("AMS 1 Tray 3", "A3")]
     if holder_slot:
         c.slots.append(SlotDef("External Spool 2", "Ext 2"))
@@ -893,19 +898,53 @@ def _split(c, **kwargs):
     return [(row["label"], round(row["weight"], 2)) for row in c.breakdown(**kwargs)["slots"]]
 
 
-def test_a_dual_hotend_job_keeps_both_hotends_filament():
-    c, show = _dual_hotend()
-    whole = [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+def _spool(serial, filament, price, **marks):
+    return {"filament": filament, "color_name": filament + " colour", "color_code": "#101010",
+            "serial": serial, "cost_per_kg": price, "disabled": False,
+            "external": False, "external_2": False, **marks}
+
+
+def test_none_of_it_runs_for_a_single_nozzle_printer():
+    """Without the flag the coordinator reads the printer's report exactly as
+    it always did: not one of the dual-hotend methods is reached."""
+    c, show = _dual_hotend(dual=False, holder_slot=True)
+    assert c.dual_nozzle is False
+
+    def never(*args, **kwargs):
+        raise AssertionError("dual-nozzle code ran for a single-nozzle printer")
+
+    for name in _DUAL_CODE:
+        setattr(c, name, never)
+    c._saw_print_start = True
 
     show(_TRAYS)
-    assert _split(c) == whole
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+    assert c.printing_slots() == ["A1", "A3"]
+    show(_HOLDER)
+    # A holder listed as a slot is an ordinary slot there, whole figure and all.
+    assert _split(c) == [("Ext 2", 126.26)]
+    assert c.printing_slots() == ["Ext 2"]
+    assert "holder" not in c.breakdown()["slots"][0]
+    c.sync_slot_prices()
+    c.forget_last_breakdown()
+    assert c.last_good is None
+
+
+def test_a_dual_hotend_job_keeps_both_hotends_filament():
+    c, show = _dual_hotend()
+
+    show(_TRAYS)
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("Ext R", 101.46)], \
+        "not seen on a holder yet, and nothing says which: the first"
+    whole = [("A1", 11.62), ("A3", 13.18), ("Ext L", 101.46)]
     show(_HOLDER)
     assert _split(c) == whole, "the trays are still part of the job"
     result = c.breakdown()
     assert result["restored"] is False, "read live, not replayed from the snapshot"
     assert result["weight"] == pytest.approx(126.26)
+    assert result["source"] == "mixed"
     show(_TRAYS)
-    assert _split(c) == whole
+    assert _split(c) == whole, "the row stays with the holder it was seen on"
 
     # And when the attributes vanish altogether — a restart — the snapshot
     # that stands in is the whole job, not one hotend's half of it.
@@ -917,31 +956,30 @@ def test_a_dual_hotend_job_keeps_both_hotends_filament():
 def test_a_job_that_opens_on_the_holder_is_split_once_the_trays_report():
     c, show = _dual_hotend()
     show(_HOLDER)
-    assert _split(c) == [("External", 126.26)], "nothing else is known yet"
+    assert _split(c) == [("Ext L", 126.26)], "nothing else is known yet"
+    assert c.breakdown()["source"] == "external"
     show(_TRAYS)
-    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("Ext L", 101.46)]
     show(_HOLDER)
-    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)]
+    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("Ext L", 101.46)]
 
 
-def test_a_holder_that_is_a_slot_takes_what_the_trays_leave():
+def test_a_holder_listed_as_a_slot_is_passed_over():
+    """An older setup read the holder off the attributes as a slot. On a
+    dual-hotend printer it is no slot: its share is the holder's own row, and
+    never the whole-job figure the printer puts on it."""
     c, show = _dual_hotend(holder_slot=True)
-    show(_TRAYS)
-    assert _split(c) == [("A1", 11.62), ("A3", 13.18), ("External", 101.46)], \
-        "no holder shown yet: the remainder is anonymous"
-
-    whole = [("A1", 11.62), ("A3", 13.18), ("Ext 2", 101.46)]
+    whole = [("A1", 11.62), ("A3", 13.18), ("Ext L", 101.46)]
     show(_HOLDER)
-    assert _split(c) == whole, "its share, never the whole job it reports"
-    show(_TRAYS)
-    assert _split(c) == whole, "the row does not change hands with the hotend"
-
-    # Opening on the holder: all of it, until the trays say otherwise.
-    c, show = _dual_hotend(holder_slot=True)
-    show(_HOLDER)
-    assert _split(c) == [("Ext 2", 126.26)]
+    assert _split(c) == [("Ext L", 126.26)]
     show(_TRAYS)
     assert _split(c) == whole
+    show(_HOLDER)
+    assert _split(c) == whole
+
+    from custom_components.bambu_costs.dual_nozzle import tray_slots
+
+    assert [slot.label for slot in tray_slots(c.slots)] == ["A1", "A3"]
 
 
 def test_a_remembered_list_that_leaves_the_holder_nothing_is_another_runs():
@@ -952,7 +990,7 @@ def test_a_remembered_list_that_leaves_the_holder_nothing_is_another_runs():
     show({"AMS 1 Tray 1": 126.26})
     assert _split(c) == [("A1", 126.26)]
     show({"External Spool": 126.26})
-    assert _split(c) == [("External", 126.26)]
+    assert _split(c) == [("Ext R", 126.26)]
 
 
 def test_reading_the_split_does_not_remember_it():
@@ -960,7 +998,8 @@ def test_reading_the_split_does_not_remember_it():
     show(_TRAYS)
     assert len(_split(c, remember=False)) == 3
     show(_HOLDER)
-    assert _split(c, remember=False) == [("External", 126.26)]
+    assert _split(c, remember=False) == [("Ext L", 126.26)]
+    assert c.job_holder is None, "a read does not note the holder either"
 
 
 def test_trays_keep_their_mark_while_the_other_hotend_prints():
@@ -971,7 +1010,151 @@ def test_trays_keep_their_mark_while_the_other_hotend_prints():
     assert c.printing_slots() == ["A1", "A3"]
     show(_HOLDER)
     c.breakdown()
-    assert c.printing_slots() == ["A1", "A3", "Ext 2"]
+    assert c.printing_slots() == ["A1", "A3"]
+
+
+def test_each_holder_has_its_own_spool_and_price():
+    c, show = _dual_hotend()
+    c.data = {"tags": [
+        _spool("AAA", "PETG", 12.0, external=True),
+        _spool("BBB", "PLA", 30.0, external_2=True),
+    ]}
+    show({"External Spool 2": 126.26})
+    row = c.breakdown()["slots"][0]
+    assert (row["id"], row["holder"], row["label"]) == ("external", 2, "Ext L")
+    assert (row["filament"], row["price"], row["price_source"]) == ("PLA", 30.0, "external")
+    assert row["cost"] == pytest.approx(126.26 / 1000 * 30.0)
+
+    show({"External Spool": 126.26})
+    row = c.breakdown()["slots"][0]
+    assert (row["holder"], row["label"], row["filament"], row["price"]) == \
+        (1, "Ext R", "PETG", 12.0)
+
+    # No spool declared on the left holder: its own number prices the row,
+    # and an unset number leaves it at the default.
+    c.data = {"tags": [_spool("AAA", "PETG", 12.0, external=True)]}
+    c.values["external_2_filament_price"] = 18.0
+    show({"External Spool 2": 126.26})
+    row = c.breakdown()["slots"][0]
+    assert (row["filament"], row["price"], row["price_source"]) == ("", 18.0, "holder")
+    c.values["external_2_filament_price"] = 0.0
+    c.values["default_filament_price"] = 21.0
+    row = c.breakdown()["slots"][0]
+    assert (row["price"], row["price_source"]) == (21.0, "default")
+
+
+def test_a_job_not_yet_seen_on_a_holder_goes_to_the_only_one_with_a_spool():
+    c, show = _dual_hotend()
+    show(_TRAYS)
+
+    # Declared on the left one only.
+    c.data = {"tags": [_spool("BBB", "PLA", 30.0, external_2=True)]}
+    assert _split(c)[-1] == ("Ext L", 101.46)
+
+    # What the printer reports outranks what was declared.
+    c.entry.options = {"dual_nozzle": True, "external_spool": "sensor.right",
+                       "external_spool_2": "sensor.left"}
+    c.external_loaded, c.external_loaded_2 = True, False
+    assert _split(c)[-1] == ("Ext R", 101.46)
+
+    # Both loaded and both declared says nothing: the first, until it is seen.
+    c.external_loaded_2 = True
+    c.data = {"tags": [_spool("AAA", "PETG", 12.0, external=True),
+                       _spool("BBB", "PLA", 30.0, external_2=True)]}
+    assert _split(c)[-1] == ("Ext R", 101.46)
+
+    # A note from another job is not this job's.
+    c.job_holder = {"job": "Something else", "total": 126.26, "attribute": "External Spool 2"}
+    assert _split(c)[-1] == ("Ext R", 101.46)
+    c.job_holder = {"job": "Job", "total": 126.26, "attribute": "External Spool 2"}
+    assert _split(c)[-1] == ("Ext L", 101.46)
+    c.forget_last_breakdown()
+    assert c.job_holder is None, "a new job starts without the last one's holder"
+
+
+def test_the_second_holders_number_follows_its_declared_spool():
+    c, _show = _dual_hotend()
+    c.data = {"tags": [
+        _spool("AAA", "PETG", 12.0, external=True),
+        _spool("BBB", "PLA", 30.0, external_2=True),
+    ]}
+    assert c.sync_slot_prices() == {"External": 12.0, "Ext L": 30.0}
+    assert c.value("default_filament_price") == 12.0
+    assert c.value("external_2_filament_price") == 30.0
+    assert c.sync_slot_prices() == {}, "already in step"
+
+
+def test_the_holders_are_reported_to_the_card():
+    c, _show = _dual_hotend()
+    c.data = {"tags": [_spool("BBB", "PLA", 30.0, external_2=True)]}
+    assert [(h["holder"], h["side"], h["chip"], h["serial"], h["loaded"])
+            for h in c.holders_report()] == [
+        (1, "right", "EXT R", "", None),
+        (2, "left", "EXT L", "BBB", None),
+    ], "no sensor configured: the chips are not gated"
+
+    c.entry.options = {"dual_nozzle": True, "external_spool": "sensor.right",
+                       "external_spool_2": "sensor.left"}
+    assert [h["loaded"] for h in c.holders_report()] == [False, False], \
+        "configured but never read: not loaded"
+    assert c.observe_second_holder("?") is False
+    assert c.observe_second_holder("Generic PLA") is True
+    # The printer going away is not the spool coming off.
+    assert c.observe_second_holder("unavailable") is True
+    assert [h["loaded"] for h in c.holders_report()] == [False, True]
+    assert c.observe_second_holder("Empty") is False
+
+
+def test_the_dual_state_survives_a_restart():
+    c, show = _dual_hotend()
+    show(_HOLDER)
+    c.breakdown()
+    c.observe_second_holder("Generic PLA")
+    stored = c.dual_state()
+    assert stored["external_loaded_2"] is True
+    assert stored["job_holder"]["attribute"] == "External Spool 2"
+
+    fresh, show = _dual_hotend()
+    fresh.restore_dual_state(stored)
+    show(_TRAYS)
+    assert _split(fresh)[-1] == ("Ext L", 101.46), "the job keeps its holder"
+
+    # A live reading taken before the restore stands; junk is ignored.
+    live, _show = _dual_hotend()
+    live.observe_second_holder("?")
+    live.restore_dual_state(stored)
+    assert live.external_loaded_2 is False
+    live.restore_dual_state(None)
+    live.restore_dual_state("junk")
+
+
+def test_a_spool_is_declared_on_a_holder_through_the_store():
+    c, _show = _dual_hotend()
+    import asyncio
+
+    calls = []
+
+    class Store:
+        def set_holder(self, serial, mark, marks):
+            calls.append((serial, mark, marks))
+            return 1
+
+    async def _exec(fn, *args):
+        return fn(*args)
+
+    async def _refresh():
+        calls.append("refresh")
+
+    c.store = Store()
+    c._tag_write_lock = asyncio.Lock()
+    c.hass.async_add_executor_job = _exec
+    c.async_request_refresh = _refresh
+    c.sync_slot_prices = lambda: calls.append("sync")
+    assert _run(c.async_set_holder_spool("BBB", 2)) == 1
+    assert calls == [("BBB", "external_2", ("external", "external_2")), "refresh", "sync"]
+    del calls[:]
+    assert _run(c.async_set_holder_spool("", 1)) == 1
+    assert calls[0] == ("", "external", ("external", "external_2"))
 
 
 def test_job_row_names_each_material_once():

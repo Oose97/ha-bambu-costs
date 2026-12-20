@@ -114,6 +114,10 @@ Go to [Filament pricing](docs/filament.md) for more details.
 - Colours are named per material **and product line** (`#FFFFFF` is Jade White as PLA
   Basic, Ivory White as PLA Matte); unknown hexes get one optional web lookup. The
   per-slot split survives restarts mid-print.
+- A printer with two hotends is recognised from its device: each external spool holder
+  gets a spool, a price and a job row of its own, and a job's filament is put together
+  from both hotends. It is a switch of its own, so no other printer is affected. See
+  [dual-hotend printers](docs/filament.md#dual-hotend-printers).
 
 ### Cards
 
