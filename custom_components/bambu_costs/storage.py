@@ -211,6 +211,10 @@ class BambuCostsStore:
         self.jobs_path = os.path.join(root, JOBS_FILE)
         self.overlay_path = os.path.join(root, OVERLAY_FILE)
         self.covers_path = os.path.join(root, COVERS_DIR)
+        # True/false tag columns beyond TAG_FIELDS. None, unless the printer
+        # has two hotends: dual_nozzle.py then names the second external
+        # holder's mark here.
+        self.extra_tag_flags: tuple[str, ...] = ()
 
     # ── the current job's edits ──────────────────────────────────────────────
     def read_overlay(self) -> dict[str, Any]:
@@ -275,6 +279,8 @@ class BambuCostsStore:
                     "external": is_flag(raw.get("external")),
                 }
             )
+            for name in self.extra_tag_flags:
+                rows[-1][name] = is_flag(raw.get(name))
         return rows
 
     @staticmethod
@@ -310,8 +316,14 @@ class BambuCostsStore:
             }
             for t in tags
         ]
+        fields = TAG_FIELDS
+        if self.extra_tag_flags:
+            fields = [*TAG_FIELDS, *self.extra_tag_flags]
+            for row, tag in zip(rows, tags):
+                for name in self.extra_tag_flags:
+                    row[name] = "true" if is_flag(tag.get(name)) else ""
         self._backup(self.tags_path)
-        self._write_rows(self.tags_path, TAG_FIELDS, rows)
+        self._write_rows(self.tags_path, fields, rows)
         return len(rows)
 
     def set_tag_price(self, serial: str, price: float) -> int:
@@ -362,6 +374,30 @@ class BambuCostsStore:
             on = bool(wanted) and wanted in self._serials(tag)
             if bool(tag.get("external")) != on:
                 tag["external"] = on
+                changed += 1
+        if changed:
+            self.write_tags(tags)
+        return changed
+
+    def set_holder(self, serial: str, mark: str, marks: tuple[str, ...]) -> int:
+        """Declare the spool on one of several holders (a dual-hotend printer).
+
+        ``mark`` is that holder's flag, ``marks`` every holder's. It works as
+        :meth:`set_external` does for the one flag, and since a spool sits
+        on one holder at a time, the rows that take the mark lose the
+        others. An empty serial clears the holder. Returns the number of
+        rows that changed.
+        """
+        tags = self.read_tags()
+        wanted = serial.strip().lower()
+        changed = 0
+        for tag in tags:
+            on = bool(wanted) and wanted in self._serials(tag)
+            flags = {mark: on}
+            if on:
+                flags.update({other: False for other in marks if other != mark})
+            if any(bool(tag.get(name)) != value for name, value in flags.items()):
+                tag.update(flags)
                 changed += 1
         if changed:
             self.write_tags(tags)

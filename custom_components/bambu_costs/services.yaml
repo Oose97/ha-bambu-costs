@@ -53,6 +53,14 @@ set_external_spool:
       example: 8CDFFF0100000100
       selector:
         text:
+    holder:
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 2
+          mode: box
 
 log_job:
   fields:

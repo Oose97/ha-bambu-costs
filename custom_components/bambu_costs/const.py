@@ -49,6 +49,10 @@ CONF_FILAMENT_INVENTORY: Final = "filament_inventory"
 # spool on the external holder and reads "?" when nothing is set; with it
 # configured, the tags card shows the EXT chip only while a spool is set.
 CONF_EXTERNAL_SPOOL: Final = "external_spool"
+# A printer with two hotends: the flag that switches on everything in
+# dual_nozzle.py, and the sensor of the second external spool holder.
+CONF_DUAL_NOZZLE: Final = "dual_nozzle"
+CONF_EXTERNAL_SPOOL_2: Final = "external_spool_2"
 CONF_LENGTH: Final = "print_length"
 CONF_NOZZLE_SIZE: Final = "nozzle_size"
 CONF_NOZZLE_TYPE: Final = "nozzle_type"
@@ -96,6 +100,12 @@ SLOT_SEPARATOR: Final = "|"
 # Anything above this (in grams) is treated as filament from an un-tracked
 # source — an external spool — rather than as rounding noise.
 EXTERNAL_TOLERANCE_G: Final = 0.1
+
+# What the printer integration calls its external spool holders among the
+# print_weight attributes. Unlike a tray's, a holder's figure is not a share:
+# while a holder is the active one it carries the WHOLE job's weight and the
+# tray list is hidden. A dual-hotend printer has two holders, one per hotend.
+EXTERNAL_SPOOL_ATTRIBUTES: Final = ("External Spool", "External Spool 2")
 
 # ── services ─────────────────────────────────────────────────────────────────
 SERVICE_WRITE_TAGS: Final = "write_tags"
@@ -164,6 +174,7 @@ ATTR_TAGS: Final = "tags"
 ATTR_ROWS: Final = "rows"
 ATTR_SERIAL: Final = "serial"
 ATTR_PRICE: Final = "price"
+ATTR_HOLDER: Final = "holder"
 
 # ── number entities that always exist (per-slot prices are added on top) ──────
 # key, translation/name, unit, min, max, step, default
@@ -190,3 +201,6 @@ NUMBER_DEFS: Final = (
 )
 
 SLOT_PRICE_PREFIX: Final = "filament_price_"
+# The second external holder's price, on a dual-hotend printer only. The
+# first holder's is the default filament price, as on every other printer.
+EXTERNAL_2_PRICE_KEY: Final = "external_2_filament_price"

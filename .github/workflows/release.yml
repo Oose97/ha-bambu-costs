@@ -1,10 +1,16 @@
-# Cuts a release when the manifest version changes on main.
+# Publishes what lands on main as a pre-release, and the release itself by hand.
+#
+# Every merge that Validate passes becomes vX.Y.Z-beta.N: X.Y.Z read from
+# manifest.json, N counting up by itself. That makes a change installable and
+# testable before it is the version everyone gets. The release proper, vX.Y.Z,
+# is cut only when this workflow is run by hand (Actions → Release → Run
+# workflow, on main), and is tagged on the commit main is at.
 #
 # Triggered by Validate finishing rather than by the push itself, so a commit
-# that fails hassfest or HACS never becomes a release. The version is read from
-# manifest.json rather than bumped here: the manifest is what Home Assistant
-# and HACS actually read, so it stays the single source of truth and the tag
-# follows it.
+# that fails hassfest, HACS or the tests never becomes even a pre-release. The
+# version is read from manifest.json rather than bumped here: the manifest is
+# what Home Assistant and HACS actually read, so it stays the single source of
+# truth and the tags follow it.
 name: Release
 
 on:
@@ -16,46 +22,147 @@ on:
 
 permissions:
   contents: write
+  # The hand-run release checks that Validate passed on the commit it tags.
+  actions: read
+
+# One at a time: two merges in quick succession must not both count the same
+# next pre-release number.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
     name: Tag and release
     runs-on: ubuntu-latest
+    # Validate also runs nightly, on demand and for pull requests. Only its
+    # run for a push to main — a merge — is something new to publish.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     steps:
       - uses: actions/checkout@v7
         with:
           # workflow_run runs against the default branch, so check out the
-          # commit that was actually validated.
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          # commit that was actually validated. All history, for the tags.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
-      - name: Read the manifest version
-        id: manifest
+      - name: Decide what to publish
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
+          set -euo pipefail
+
           version="$(jq -r .version custom_components/bambu_costs/manifest.json)"
           if [ -z "$version" ] || [ "$version" = "null" ]; then
             echo "::error::manifest.json has no version"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null 2>&1; then
-            echo "::notice::v$version is already released; nothing to do"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "release=true" >> "$GITHUB_OUTPUT"
+          final="v${version}"
+          sha="$(git rev-parse HEAD)"
+
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::${sha:0:7} is not on main; nothing is published from anywhere else"
+            exit 1
           fi
 
-      - name: Create the release
-        if: steps.manifest.outputs.release == 'true'
+          released=false
+          if git rev-parse -q --verify "refs/tags/${final}" >/dev/null; then
+            released=true
+          fi
+
+          # The newest release proper other than this one: where the notes of
+          # a version's first pre-release, and of the release itself, start.
+          previous="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | grep -Fvx "$final" | sort -V | tail -n 1 || true)"
+
+          # The highest pre-release number this version has reached so far.
+          last=0
+          for existing in $(git tag --list "${final}-beta.*"); do
+            number="${existing#"${final}-beta."}"
+            case "$number" in
+              '' | *[!0-9]*) continue ;;
+            esac
+            if [ "$number" -gt "$last" ]; then
+              last="$number"
+            fi
+          done
+
+          tag=""
+          prerelease=""
+          notes_from=""
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # Run by hand: the release proper, on the commit main is at.
+            if [ "$REF" != "refs/heads/main" ]; then
+              echo "::error::Run this from main; a release is not cut from ${REF#refs/heads/}"
+              exit 1
+            fi
+            if [ "$released" = "true" ]; then
+              echo "::error::${final} is already released. The next one starts when manifest.json carries a new version."
+              exit 1
+            fi
+            passed="$(gh run list --workflow validate.yml --commit "$sha" --status success \
+              --limit 1 --json databaseId --jq 'length')"
+            if [ "$passed" = "0" ]; then
+              echo "::error::Validate has not passed on ${sha:0:7}. Wait for it to finish (or fix it), then run this again."
+              exit 1
+            fi
+            tag="$final"
+            prerelease=false
+            notes_from="$previous"
+          elif [ "$released" = "true" ]; then
+            # A pre-release of a version that is already out would sort
+            # before it. The next series starts with the next version.
+            echo "::notice::${final} is already released; nothing is published until manifest.json carries the next version"
+          else
+            base=""
+            if [ "$last" -gt 0 ]; then
+              base="${final}-beta.${last}"
+            fi
+            # Documentation-only merges, and a re-run on a commit that is
+            # already published, ship nothing new.
+            if [ -n "$base" ] && git diff --quiet "$base" "$sha" -- custom_components hacs.json; then
+              echo "::notice::Nothing the integration ships has changed since ${base}; no new pre-release"
+            else
+              tag="${final}-beta.$((last + 1))"
+              prerelease=true
+              notes_from="${base:-$previous}"
+            fi
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "prerelease=${prerelease}"
+            echo "notes_from=${notes_from}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        if: steps.plan.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.manifest.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+          NOTES_FROM: ${{ steps.plan.outputs.notes_from }}
         run: |
-          gh release create "v${VERSION}" \
-            --title "v${VERSION}" \
-            --generate-notes \
-            --target "$(git rev-parse HEAD)"
-          echo "::notice::Released v${VERSION}"
+          set -euo pipefail
+
+          args=(--title "$TAG" --target "$(git rev-parse HEAD)" --generate-notes)
+          if [ -n "$NOTES_FROM" ]; then
+            args+=(--notes-start-tag "$NOTES_FROM")
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease --latest=false)
+            args+=(--notes "Pre-release of v${VERSION}, built from \`main\` for trying a change before it becomes the release. HACS offers it when beta versions are enabled for this repository.")
+          else
+            args+=(--latest)
+          fi
+
+          gh release create "$TAG" "${args[@]}"
+          echo "::notice::Published ${TAG}"

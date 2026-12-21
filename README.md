@@ -114,6 +114,10 @@ Go to [Filament pricing](docs/filament.md) for more details.
 - Colours are named per material **and product line** (`#FFFFFF` is Jade White as PLA
   Basic, Ivory White as PLA Matte); unknown hexes get one optional web lookup. The
   per-slot split survives restarts mid-print.
+- A printer with two hotends is recognised from its device: each external spool holder
+  gets a spool, a price and a job row of its own, and a job's filament is put together
+  from both hotends. It is a switch of its own, so no other printer is affected. See
+  [dual-hotend printers](docs/filament.md#dual-hotend-printers).
 
 ### Cards
 
@@ -158,8 +162,9 @@ Go to [Data on disk](docs/data.md) for more details.
 
 Go to [Releasing](docs/releasing.md) for more details.
 
-- The version lives in `manifest.json`; a release is cut automatically once Validate
-  passes on `main`.
+- The version lives in `manifest.json`. Every merge that passes Validate on `main` is
+  published as a pre-release, `vX.Y.Z-beta.N`, numbered by itself; the release proper
+  is cut by running the Release workflow by hand.
 
 ## Automations
 

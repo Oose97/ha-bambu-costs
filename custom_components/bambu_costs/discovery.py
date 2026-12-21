@@ -33,6 +33,7 @@ from .const import (
     CONF_START_TIME,
     CONF_TASK_NAME,
 )
+from .dual_nozzle import dual_slots, holder_sensors
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -123,6 +124,14 @@ def discover(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
                 found[role] = matches[0].entity_id
                 break
 
+    # A printer with two hotends has two external spool holders, and that
+    # changes what is set up: see dual_nozzle.py. None on any other printer.
+    holders = holder_sensors(hass, family)
+    if holders:
+        # Which sensor is which holder's goes by side, not by sort order.
+        found.pop(CONF_EXTERNAL_SPOOL, None)
+        found.update(holders)
+
     trays = sorted(
         (e for e in entries if e.translation_key == TRAY_KEY),
         key=lambda e: e.entity_id,
@@ -134,6 +143,9 @@ def discover(hass: HomeAssistant, device_id: str) -> dict[str, Any]:
         # empty until a print ran. The AMS devices themselves know enough
         # to derive the names instead — only as a pre-fill, shown for review.
         slots, unpaired = _slots_from_devices(trays, devices)
+    elif holders:
+        derived, _underived = _slots_from_devices(trays, devices)
+        slots, unpaired = dual_slots(slots, unpaired, derived)
     if slots:
         found[CONF_SLOTS] = slots
 

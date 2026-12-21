@@ -29,6 +29,7 @@ from .const import (
     ATTR_ENTRY_ID,
     ATTR_PRICE,
     ATTR_ROWS,
+    ATTR_HOLDER,
     ATTR_SERIAL,
     ATTR_TAGS,
     CONF_CAMERA,
@@ -58,6 +59,7 @@ from .const import (
     URL_COVERS,
 )
 from .coordinator import BambuCostsCoordinator
+from .dual_nozzle import async_adopt, async_track_second_holder
 from .storage import as_float
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +81,8 @@ _TAG_SCHEMA = vol.Schema(
         vol.Optional("remaining_g"): vol.Any(vol.Coerce(float), cv.string),
         # And which spool is on the external holder — a save must keep it.
         vol.Optional("external"): vol.Any(cv.boolean, cv.string),
+        # A dual-hotend printer's second holder; ignored for any other.
+        vol.Optional("external_2"): vol.Any(cv.boolean, cv.string),
         vol.Optional("cost_per_kg"): vol.Coerce(float),
         vol.Optional("disabled"): vol.Any(cv.boolean, cv.string),
     },
@@ -229,6 +233,8 @@ _SET_EXTERNAL_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY_ID): cv.string,
         vol.Optional(ATTR_SERIAL, default=""): cv.string,
+        # Which holder, on a dual-hotend printer: 1 the right one, 2 the left.
+        vol.Optional(ATTR_HOLDER, default=1): vol.Coerce(int),
     }
 )
 
@@ -295,6 +301,13 @@ def _safe_path(hass: HomeAssistant, path: str | None, must_be_dir: bool = False)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Bambu Print Costs from a config entry."""
+    # An entry made before dual-hotend printers were told apart is looked at
+    # once more. Any other printer's entry is left as it is, and a look that
+    # fails must never be what stops an entry from loading.
+    try:
+        async_adopt(hass, entry)
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("Could not check whether the printer has two hotends")
     coordinator = BambuCostsCoordinator(hass, entry)
     await hass.async_add_executor_job(coordinator.store.ensure)
     # The Printing-now card's edits to the current job, from before a restart.
@@ -322,6 +335,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_track_print_status(hass, entry, coordinator)
     _async_track_finish_estimate(hass, entry, coordinator)
     _async_track_external_spool(hass, entry, coordinator)
+    if coordinator.dual_nozzle:
+        async_track_second_holder(hass, entry, coordinator)
     _async_track_trays(hass, entry, coordinator)
     _async_track_inventory(hass, entry, coordinator)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
@@ -699,6 +714,18 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _set_external_spool(call: ServiceCall) -> ServiceResponse:
         coordinator = _resolve(hass, call)
+        holder = call.data[ATTR_HOLDER]
+        if coordinator.dual_nozzle:
+            if holder not in (1, 2):
+                raise ServiceValidationError("holder is 1 (right) or 2 (left)")
+            changed = await coordinator.async_set_holder_spool(
+                call.data[ATTR_SERIAL], holder
+            )
+            return {"changed": changed}
+        if holder != 1:
+            raise ServiceValidationError(
+                "This printer is not set up as a dual-nozzle one: it has one external holder"
+            )
         changed = await coordinator.async_set_external_spool(call.data[ATTR_SERIAL])
         return {"changed": changed}
 

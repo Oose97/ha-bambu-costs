@@ -32,6 +32,7 @@ from .const import (
     URL_COVERS,
 )
 from .coordinator import BambuCostsCoordinator
+from .dual_nozzle import holder_price_targets
 from .storage import count_spools
 
 
@@ -52,14 +53,20 @@ class BreakdownSnapshot(ExtraStoredData):
     # Whether the printer last reported a spool on its external holder, so a
     # restart with the printer switched off keeps the tags card's EXT chip.
     external_loaded: bool | None = None
+    # What a dual-hotend printer keeps on top (dual_nozzle.py). Not stored
+    # for any other printer.
+    dual: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "snapshot": self.snapshot,
             "slots": self.slots,
             "finish_estimate": self.finish_estimate,
             "external_loaded": self.external_loaded,
         }
+        if self.dual is not None:
+            data["dual"] = self.dual
+        return data
 
 
 async def async_setup_entry(
@@ -122,6 +129,7 @@ class FilamentBreakdownSensor(BambuCostsSensor, RestoreEntity):
             self.coordinator.slot_memory,
             self.coordinator.finish_estimate,
             self.coordinator.external_loaded,
+            self.coordinator.dual_state() if self.coordinator.dual_nozzle else None,
         )
 
     async def async_added_to_hass(self) -> None:
@@ -145,6 +153,8 @@ class FilamentBreakdownSensor(BambuCostsSensor, RestoreEntity):
             loaded = data.get("external_loaded")
             if isinstance(loaded, bool) and self.coordinator.external_loaded is None:
                 self.coordinator.external_loaded = loaded
+            if self.coordinator.dual_nozzle:
+                self.coordinator.restore_dual_state(data.get("dual"))
 
         # The breakdown is derived from another entity's attributes, so it has
         # to follow that entity as well as the coordinator's price changes.
@@ -402,7 +412,7 @@ class TagLibrarySensor(BambuCostsSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         tags = self.coordinator.data.get("tags", [])
-        return {
+        attributes = {
             "data": tags,
             # The owning config entry: the card passes it back on every
             # service call, so several entries (a second printer, a test
@@ -426,6 +436,12 @@ class TagLibrarySensor(BambuCostsSensor):
             # The palette's names, for the card's colour-name dropdown.
             "color_names": list(COLOR_NAME_OPTIONS),
         }
+        if self.coordinator.dual_nozzle:
+            # A dual-hotend printer has a holder per hotend: which spool is
+            # declared on each, and whether the printer reports one there.
+            # The card reads these in place of the two attributes above.
+            attributes["holders"] = self.coordinator.holders_report()
+        return attributes
 
     def _price_targets(self) -> list[dict[str, Any]]:
         """Every number a filament price can be pushed into, default first.
@@ -442,6 +458,10 @@ class TagLibrarySensor(BambuCostsSensor):
         wanted: list[tuple[str, str, bool]] = [
             (CONF_DEFAULT_FILAMENT_PRICE, "External spool (default price)", True)
         ]
+        holders: dict[str, int] = {}
+        if self.coordinator.dual_nozzle:
+            # A holder per hotend, each a target of its own.
+            wanted, holders = holder_price_targets()
         wanted += [(slot.price_key, slot.label, False) for slot in self.coordinator.slots]
 
         targets: list[dict[str, Any]] = []
@@ -451,6 +471,8 @@ class TagLibrarySensor(BambuCostsSensor):
                 target: dict[str, Any] = {"entity_id": entity_id, "label": label}
                 if external:
                     target["external"] = True
+                if key in holders:
+                    target["holder"] = holders[key]
                 targets.append(target)
         return targets
 

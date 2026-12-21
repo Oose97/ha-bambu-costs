@@ -57,6 +57,7 @@ from .const import (
     SLOT_PRICE_PREFIX,
     SLOT_SEPARATOR,
 )
+from .dual_nozzle import EXTRA_TAG_FLAGS, DualNozzleMixin, tray_slots
 from .storage import BambuCostsStore, as_float, distinct_filaments, normalise_colour
 
 _LOGGER = logging.getLogger(__name__)
@@ -108,7 +109,7 @@ def parse_slots(raw: list[str] | None) -> list[SlotDef]:
     return slots
 
 
-class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any]]):
     """Owns files, cost values and derived maths for one entry."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -123,6 +124,11 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.entry = entry
         self.store = BambuCostsStore(hass.config.path(DATA_DIR, entry.entry_id))
         self.slots = parse_slots(self.options.get(CONF_SLOTS))
+        if self.dual_nozzle:
+            # On a dual-hotend printer the external holders are not slots,
+            # and the second one keeps a mark of its own in the tag library.
+            self.slots = tray_slots(self.slots)
+            self.store.extra_tag_flags = EXTRA_TAG_FLAGS
         self.values: dict[str, float] = {}
         # Whether job covers come from the camera instead of the slicer's
         # render. Owned by the "Use camera snapshot" switch, which restores it.
@@ -325,6 +331,8 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self.value(CONF_DEFAULT_FILAMENT_PRICE) != price:
                 self.set_value(CONF_DEFAULT_FILAMENT_PRICE, price)
                 updated["External"] = price
+        if self.dual_nozzle:
+            updated.update(self._sync_holder_prices())
         return updated
 
     def observe_external_spool(self, state: str | None) -> bool | None:
@@ -381,6 +389,14 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.print_running:
             return []
         attrs = self._attrs(CONF_PRINT_WEIGHT)
+        if self.dual_nozzle:
+            # The trays keep their mark while the other hotend prints.
+            weights, _holder = self._reconciled(
+                attrs, as_float(self._state(CONF_PRINT_WEIGHT)), remember=False
+            )
+            return [
+                slot.label for slot in self.slots if weights.get(slot.attribute, 0.0) > 0
+            ]
         return [
             slot.label
             for slot in self.slots
@@ -943,6 +959,8 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def forget_last_breakdown(self) -> None:
         """Drop the snapshot so a new job never inherits the previous split."""
         self.last_good = None
+        if self.dual_nozzle:
+            self.job_holder = None
 
     # ── what is loaded in a slot ─────────────────────────────────────────────
     def _spool_in(self, slot: SlotDef, remember: bool = True) -> dict[str, Any]:
@@ -1004,9 +1022,20 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         attrs = self._attrs(CONF_PRINT_WEIGHT)
         total_weight = as_float(self._state(CONF_PRINT_WEIGHT))
 
+        # A dual-hotend printer reports a job in two alternating shapes,
+        # which dual_nozzle.py puts back together. Any other printer's
+        # report is read as it stands.
+        dual = self.dual_nozzle
+        holder: str | None = None
+        if dual:
+            weights, holder = self._reconciled(attrs, total_weight, remember)
+
         rows: list[dict[str, Any]] = []
         for slot in self.slots:
-            weight = as_float(attrs.get(slot.attribute))
+            if dual:
+                weight = weights.get(slot.attribute, 0.0)
+            else:
+                weight = as_float(attrs.get(slot.attribute))
             if weight <= 0:
                 continue
             spool = self._spool_in(slot, remember=remember)
@@ -1024,7 +1053,9 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # No slot reported, but the printer still claims filament was used —
         # either a genuine external spool, or the per-slot attributes went away
         # under us. If we hold a snapshot of this same job, trust that instead.
-        if not rows and total_weight > EXTERNAL_TOLERANCE_G:
+        # (A holder is only ever named on a dual-hotend printer: it is then
+        # reporting the job itself, so there is nothing to restore.)
+        if not rows and holder is None and total_weight > EXTERNAL_TOLERANCE_G:
             restored = self._restored_breakdown(total_weight)
             if restored is not None:
                 return restored
@@ -1037,7 +1068,10 @@ class BambuCostsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # remainder keeps the rows summing to the reported total instead of
         # silently under-counting mixed jobs.
         remainder = total_weight - slot_weight
-        if remainder > EXTERNAL_TOLERANCE_G:
+        if dual and remainder > EXTERNAL_TOLERANCE_G:
+            # Two holders: the row is the one's the job feeds from.
+            rows.append(self._holder_row(holder, total_weight, remainder, default_price))
+        elif remainder > EXTERNAL_TOLERANCE_G:
             # The spool declared external names and prices the row — the
             # job then logs what was actually on the holder. With none
             # declared, the row is anonymous and takes the default price.

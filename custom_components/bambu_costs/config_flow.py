@@ -41,11 +41,13 @@ from .const import (
     CONF_CURRENCY,
     CONF_CURRENT_LAYER,
     CONF_DEFAULT_FILAMENT_PRICE,
+    CONF_DUAL_NOZZLE,
     CONF_ELECTRICITY_PRICE,
     CONF_ELECTRICITY_PRICE_ENTITY,
     CONF_END_TIME,
     CONF_FILAMENT_INVENTORY,
     CONF_EXTERNAL_SPOOL,
+    CONF_EXTERNAL_SPOOL_2,
     CONF_ENERGY_SENSORS,
     CONF_FILAMENT_TYPES,
     CONF_LAYERS,
@@ -67,6 +69,7 @@ from .const import (
     PRINTER_MANUFACTURER,
     SLOT_SEPARATOR,
 )
+from .dual_nozzle import dual_slots
 
 _SENSOR = EntitySelector(EntitySelectorConfig(domain="sensor"))
 _SENSOR_OPT = EntitySelector(EntitySelectorConfig(domain="sensor"))
@@ -101,6 +104,8 @@ ALL_KEYS = (
     CONF_CURRENT_LAYER,
     CONF_FILAMENT_INVENTORY,
     CONF_EXTERNAL_SPOOL,
+    CONF_EXTERNAL_SPOOL_2,
+    CONF_DUAL_NOZZLE,
     CONF_LENGTH,
     CONF_NOZZLE_SIZE,
     CONF_NOZZLE_TYPE,
@@ -216,6 +221,22 @@ def _printer_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_EXTERNAL_SPOOL, description=dflt(CONF_EXTERNAL_SPOOL)
             ): _SENSOR_OPT,
+            # A dual-hotend printer has a holder per hotend. The second one's
+            # sensor is only asked for once the printer is marked as one, by
+            # discovery or by the switch below on an earlier pass.
+            **(
+                {
+                    vol.Optional(
+                        CONF_EXTERNAL_SPOOL_2, description=dflt(CONF_EXTERNAL_SPOOL_2)
+                    ): _SENSOR_OPT
+                }
+                if defaults.get(CONF_DUAL_NOZZLE)
+                else {}
+            ),
+            vol.Required(
+                CONF_DUAL_NOZZLE,
+                description={"suggested_value": bool(defaults.get(CONF_DUAL_NOZZLE))},
+            ): BooleanSelector(),
             vol.Optional(CONF_LENGTH, description=dflt(CONF_LENGTH)): _SENSOR_OPT,
             vol.Optional(CONF_NOZZLE_SIZE, description=dflt(CONF_NOZZLE_SIZE)): _SENSOR_OPT,
             vol.Optional(CONF_NOZZLE_TYPE, description=dflt(CONF_NOZZLE_TYPE)): _SENSOR_OPT,
@@ -367,6 +388,10 @@ class BambuCostsOptionsFlow(OptionsFlow):
                 config[CONF_SLOTS] = _merge_slots(
                     self._current.get(CONF_SLOTS), config.get(CONF_SLOTS)
                 )
+                if config.get(CONF_DUAL_NOZZLE):
+                    # On a dual-hotend printer the holders are not slots: a
+                    # line for one, kept from an earlier setup, goes.
+                    config[CONF_SLOTS], _free = dual_slots(config[CONF_SLOTS], [], [])
                 self._data.update(config)
             # Carried forward even when the box was left alone, because the
             # options are rebuilt from ALL_KEYS and anything absent is dropped.

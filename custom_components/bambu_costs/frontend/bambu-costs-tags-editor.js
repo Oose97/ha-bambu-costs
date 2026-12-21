@@ -70,6 +70,7 @@ class BambuCostsTagsEditor extends HTMLElement {
       (st && st.attributes && st.attributes.printing) || [],
       (st && st.attributes && st.attributes.external) || "",
       (st && st.attributes && st.attributes.external_loaded) ?? null,
+      (st && st.attributes && st.attributes.holders) || null,
     ]);
     // A repaint renders the in-memory rows, so unsaved edits survive it —
     // but it would steal the caret from a cell mid-keystroke, so a focused
@@ -145,6 +146,8 @@ class BambuCostsTagsEditor extends HTMLElement {
       disabled: this._isDisabled(r.disabled),
       // Not edited here (SET declares it) but carried, so a save keeps it.
       external: !!r.external,
+      // A dual-hotend printer's second holder, carried the same way.
+      external_2: !!r.external_2,
     }));
     this._rows = this._grouped();
     this._dirty = false;
@@ -257,6 +260,29 @@ class BambuCostsTagsEditor extends HTMLElement {
     return `<span class="ldchip ext" title="This spool is on the external holder — every job's External row is named and priced from it">EXT</span>`;
   }
 
+  // A dual-hotend printer has an external holder per hotend, and the sensor
+  // then lists them: the spool declared on each, and whether the printer
+  // reports one there. Null on any other printer, where the single-holder
+  // code above is all that runs.
+  _holders() {
+    const st = this._hass && this._hass.states[this._cfg.entity];
+    const list = st && st.attributes && st.attributes.holders;
+    return Array.isArray(list) && list.length ? list : null;
+  }
+
+  _onHolder(r, h) {
+    const ext = String((h && h.serial) || "").trim().toLowerCase();
+    if (!ext) return false;
+    return [r.serial, r.serial_2].some(s => String(s || "").trim().toLowerCase() === ext);
+  }
+
+  // A chip naming the side, gated on that holder's own sensor the way the
+  // single chip is on the one sensor.
+  _holderChipsHtml(r, holders) {
+    return holders.filter(h => h.loaded !== false && this._onHolder(r, h)).map(h =>
+      `<span class="ldchip ext side" title="This spool is on the ${this._esc(h.side)} external holder — a job's ${this._esc(h.label)} row is named and priced from it">${this._esc(h.chip)}</span>`).join("");
+  }
+
   // The slot holding THIS tag — own serial only, so an expanded pair chips
   // exactly the side the tray read. Falls back to serial_2 when no row owns
   // the read serial (a one-sided pairing typed by hand).
@@ -310,6 +336,7 @@ class BambuCostsTagsEditor extends HTMLElement {
       cost_per_kg: Number(r.cost_per_kg) || 0,
       disabled: !!r.disabled,
       external: !!r.external,
+      ...(this._holders() ? { external_2: !!r.external_2 } : {}),
     }));
   }
 
@@ -618,6 +645,9 @@ class BambuCostsTagsEditor extends HTMLElement {
              no AMS unit's, and room for it beside a slot chip. */
           .ldchip.ext { background:#607D8B; }
           td.flcell:has(.ldchip + .ldchip) input.cell { width:calc(100% - 96px); }
+          /* A dual-hotend printer's chip names the side, and is that much wider. */
+          td.flcell:has(.ldchip.side) input.cell { width:calc(100% - 60px); }
+          td.flcell:has(.ldchip + .ldchip.side) input.cell { width:calc(100% - 110px); }
           .exp { background:none; border:1px solid var(--divider-color); border-radius:6px;
             color:var(--secondary-text-color); font-size:10px; line-height:1;
             width:20px; height:20px; padding:0; cursor:pointer; margin-left:2px;
@@ -1193,10 +1223,13 @@ class BambuCostsTagsEditor extends HTMLElement {
         // Expanded, the chip moves down to the tag that is actually in the
         // tray; collapsed, the spool row carries it.
         const slot = this._showLoaded && !expanded ? this._slotOf(r) : null;
-        const ext = this._showLoaded && this._showsExternal(r);
+        const holders = this._holders();
+        const ext = !this._showLoaded ? ""
+          : holders ? this._holderChipsHtml(r, holders)
+          : this._showsExternal(r) ? this._extChipHtml() : "";
         return `<td class="flcell"><input class="cell" type="text" data-k="${k}" data-f="filament"
                 value="${this._esc(r.filament)}">${slot === null ? "" :
-          this._chipHtml(slot, "This spool is in the AMS now")}${ext ? this._extChipHtml() : ""}</td>`;
+          this._chipHtml(slot, "This spool is in the AMS now")}${ext}</td>`;
       }
       case "hex":
         return `<td><input class="cell hx" type="text" data-k="${k}" data-f="hex"
@@ -1259,6 +1292,11 @@ class BambuCostsTagsEditor extends HTMLElement {
     const val = Number(row.cost_per_kg) || 0;
     const targets = this._priceTargets();
     const isExt = this._isExternal(row);
+    // On a dual-hotend printer each external target is a holder of its own.
+    const holders = this._holders();
+    const onTarget = t => !!t.external && (holders
+      ? this._onHolder(row, holders.find(h => h.holder === t.holder))
+      : isExt);
     const what = `${this._esc(row.filament || "this filament")}`
       + (row.color_name ? ` · ${this._esc(row.color_name)}` : "");
 
@@ -1275,14 +1313,14 @@ class BambuCostsTagsEditor extends HTMLElement {
             <div class="bte-target">
               <span class="bte-target-label">
                 <span class="bte-target-name">${this._esc(t.label)}${
-                  t.external && isExt ? " · this spool" : ""}</span>
+                  onTarget(t) ? " · this spool" : ""}</span>
                 <span class="bte-target-cur" data-cur="${this._esc(t.entity_id)}"></span>
               </span>${
-              t.external && isExt
-                ? `<button class="setdef unset" title="Stop treating this spool as the external one — the price stays">UNSET</button>`
+              onTarget(t)
+                ? `<button class="setdef unset" data-holder="${t.holder || ""}" title="Stop treating this spool as the external one — the price stays">UNSET</button>`
                 : ""}
               <button class="setdef pick" data-ent="${this._esc(t.entity_id)}"${
-                t.external ? ' data-ext="1"' : ""}${
+                t.external ? ` data-ext="1" data-holder="${t.holder || ""}"` : ""}${
                 t.external ? ' title="Pushes the price AND declares this the spool on the external holder"' : ""}>SET</button>
             </div>`).join("")}
         </div>
@@ -1306,24 +1344,41 @@ class BambuCostsTagsEditor extends HTMLElement {
       b.addEventListener("click", async e => {
         const ent = e.currentTarget.dataset.ent;
         const external = !!e.currentTarget.dataset.ext;
+        const holder = Number(e.currentTarget.dataset.holder) || null;
         close();
         await this._applyPrice(ent, val, row);
         // The default price is the external holder's: pushing a spool there
         // also declares it the spool on the holder.
-        if (external) await this._setExternal(row);
+        if (external) await this._setExternal(row, holder);
       });
     });
     const unset = ov.querySelector("button.unset");
-    if (unset) unset.addEventListener("click", async () => { close(); await this._setExternal(null); });
+    if (unset) unset.addEventListener("click", async () => {
+      const holder = Number(unset.dataset.holder) || null;
+      close();
+      await this._setExternal(null, holder);
+    });
 
     document.addEventListener("keydown", esc);
     this.appendChild(ov);
   }
 
-  async _setExternal(row) {
+  // ``holder`` is only ever given on a dual-hotend printer, which has two.
+  async _setExternal(row, holder) {
+    const side = holder
+      ? ((this._holders() || []).find(h => h.holder === holder) || {}).side : "";
     try {
       await this._hass.callService("bambu_costs", "set_external_spool",
-        this._withEntry({ serial: row ? String(row.serial || "") : "" }));
+        this._withEntry({ serial: row ? String(row.serial || "") : "",
+          ...(holder ? { holder } : {}) }));
+      const name = row
+        ? `${row.filament || "This spool"}${row.color_name ? " · " + row.color_name : ""}` : "";
+      if (side) {
+        this._msg(row
+          ? `${name} is now the spool on the ${side} external holder.`
+          : `No spool is marked on the ${side} external holder any more.`);
+        return;
+      }
       this._msg(row
         ? `${row.filament || "This spool"}${row.color_name ? " · " + row.color_name : ""} is now the external spool.`
         : "No spool is marked external any more.");

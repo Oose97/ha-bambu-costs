@@ -105,6 +105,91 @@ printer switched off keeps the last answer, so the chip survives a power-down, a
 that answer is carried across a restart too. Without the sensor, the chip simply
 follows the declaration.
 
+A printer with two hotends has two holders, each with a spool, a price and a row of
+its own: see [dual-hotend printers](#dual-hotend-printers).
+
+## Dual-hotend printers
+
+A printer with two hotends differs from every other in two ways: it has an external
+spool holder per hotend, and its report of a job's filament flips as the hotend
+changes. Both are handled by code of their own that the entry's **Dual-nozzle printer**
+option switches on. With the option off — on any other printer — none of it runs, and
+everything on this page above this section is the whole story.
+
+The option is found rather than asked for. The printer integration gives a dual-hotend
+printer two external-spool sensors where every other printer has one, so setup reads
+it off the printer's device, and an entry made before the option existed is checked
+when it loads. It is also a switch in the options, for a printer neither can see.
+Switched on by hand, it shows the left holder's sensor box the next time the options
+open; switched off, it leaves the left holder's price number behind as an unavailable
+entity that can be deleted.
+
+### Two external holders
+
+Each holder gets what the single holder has on any other printer:
+
+| | Right hotend's holder | Left hotend's holder |
+| --- | --- | --- |
+| Price | the default filament price | `number.<name>_ext_l_filament_price` |
+| Row in a job | `Ext R` | `Ext L` |
+| Chip in the tags card | `EXT R` | `EXT L` |
+| `bambu_costs.set_external_spool` | `holder: 1` | `holder: 2` |
+| Its own sensor, in the options | External spool sensor | External spool sensor, left holder |
+
+A spool is declared on a holder the way it is on a single-nozzle printer — **SET** in
+the tags card, which lists both holders, or the service — and it sits on one holder at
+a time: declaring it on one takes it off the other. The declared spool names and
+prices that holder's row, and the holder's price number follows the spool's library
+price. With no spool declared, the left holder's row takes its own number, or the
+default price while that number is 0; the right holder's price *is* the default.
+
+Sides rather than numbers, because the printer integration numbers the two against
+intuition: among the print weight attributes `External Spool` is the right hotend's
+holder and `External Spool 2` the left one's, while the holders' own devices are named
+the other way round. Setup pairs each sensor with its holder by side, and when it
+cannot tell the two apart beyond doubt it leaves the sensor boxes empty rather than
+guess: a swapped pair would go unnoticed, an empty box does not.
+
+Holders are not slots on these printers. A slot line naming one — an earlier version
+read them off the attributes — is taken off the list, its price number with it. The
+slot list is the AMS trays, and all of them: discovery adds the trays the current job
+is not using from the AMS devices themselves, since on these printers the attributes
+can be showing a holder and no tray at all.
+
+### One job from two reports
+
+The print weight sensor reports a job's filament in one of two shapes. Normally it
+lists every AMS tray the job draws from. But while an external holder is the active
+one, it hides that list and reports a single figure instead — the holder's name,
+carrying the *whole* job's weight.
+
+With an external spool on one hotend and the AMS on the other, the report flips
+between the two every time the hotend changes — so a reading taken at any one moment,
+the finish included, misses whatever the other hotend printed.
+
+The breakdown therefore reads the two shapes as halves of one picture:
+
+- The tray list, when shown, is complete in itself and is remembered for the job.
+- While a holder hides it, the remembered list stands in. The holder's share is never
+  the whole-job figure it reports but **what the trays leave of the total**.
+- That share is the row of the holder the job was seen feeding from, and stays that
+  holder's for the rest of the job, whichever hotend is printing.
+
+A job that opens on the holder shows as all-external until the printer first reports
+the trays; from then on the split is right, and the logged row is the whole job
+whichever hotend ends it. A job that opens on the AMS has not been seen on a holder
+yet: its external share goes to the holder that has a spool when only one of them
+does — as the printer reports it, else as declared — and to the right one otherwise,
+until a holder reports. The same memory covers the live dots in the tags card, so a
+tray keeps its mark while the other hotend prints.
+
+Two limits come from what the printer reports, not from the breakdown. A job fed from
+**both** external holders gives no way to tell their shares apart — the total is right,
+and it goes to the holder last seen reporting. And a remembered list is only trusted
+for the same job name and total, and only while it leaves something for the holder —
+so the same file printed again from the external spool alone is not split like its
+last run.
+
 ## The spool id learns itself
 
 Loading a spool is the one moment two identifiers are visible side by side: the RFID
@@ -193,7 +278,9 @@ the attributes disappear while the job name and total weight still match that sn
 the remembered split is used and the breakdown carries `restored: true`.
 
 It is deliberately conservative. A different job name or a changed total rejects the
-snapshot, live attributes always win over it, an External-only result is never
+snapshot, live attributes always win over it (on a
+[dual-hotend printer](#dual-hotend-printers) an external holder reporting counts as
+live), an External-only result is never
 remembered as good, and the snapshot is dropped the moment a new print starts so it can
 never be applied to different filament. Prices are kept as they were rather than
 re-resolved — the tray sensors lose their `tag_uid` in the same restart, so recomputing

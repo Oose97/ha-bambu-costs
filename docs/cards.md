@@ -60,8 +60,9 @@ per-browser view setting rather than card configuration, and stays there.
   in use right now, not merely loaded. The spool declared to be on the external holder
   wears a grey `EXT` chip, on the spool row whether or not its tags are unfolded — and,
   with the printer's [external spool sensor](filament.md#how-a-slot-gets-its-price)
-  configured, only while the printer reports a spool on the holder. The chips switch
-  off in the settings.
+  configured, only while the printer reports a spool on the holder. A
+  [dual-nozzle printer](filament.md#dual-hotend-printers) has a holder per hotend, and
+  the chip names the side: `EXT R`, `EXT L`. The chips switch off in the settings.
 - A spool moves as one block, tag rows and all, and reordering works with rows
   hidden — it steps over what is not shown. Filtering searches the whole spool,
   serials included, and surfaces the matching tag rows with it.
@@ -84,7 +85,9 @@ per-browser view setting rather than card configuration, and stays there.
   Setting the external one does a little more: it **declares that spool the one on the
   external holder**, so every job's External row is priced and named from it, and the
   spool wears an `EXT` chip beside its name until another spool takes the holder or
-  **UNSET** clears it.
+  **UNSET** clears it. On a dual-nozzle printer the picker lists both holders, the
+  right one's (the default price) and the left one's, and a spool sits on one of them
+  at a time.
 
   ![The SET picker: every price target with its current value](images/filament_set_price_modal.jpg)
 

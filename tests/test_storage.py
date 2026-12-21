@@ -591,3 +591,69 @@ def test_the_external_mark_survives_a_round_trip(store):
     # A card save sends the rows back in the sensor's shape, mark included.
     store.write_tags(rows)
     assert [t["external"] for t in store.read_tags()] == [True, False]
+
+
+# ── a dual-hotend printer's second holder (dual_nozzle.py asks for it) ───────
+def test_a_second_holders_mark_is_a_column_only_when_asked_for(store):
+    from custom_components.bambu_costs.storage import TAG_FIELDS
+
+    row = tag("AAA")
+    row["external_2"] = True
+    store.write_tags([row])
+    with open(store.tags_path, encoding="utf-8") as handle:
+        assert handle.readline().strip().split(",") == TAG_FIELDS, \
+            "any other printer's file is what it always was"
+    assert "external_2" not in store.read_tags()[0]
+
+    store.extra_tag_flags = ("external_2",)
+    store.write_tags([row, tag("BBB")])
+    with open(store.tags_path, encoding="utf-8") as handle:
+        assert handle.readline().strip().split(",") == [*TAG_FIELDS, "external_2"]
+    rows = store.read_tags()
+    assert [t["external_2"] for t in rows] == [True, False]
+    # A card save sends the rows back in the sensor's shape, mark included.
+    store.write_tags(rows)
+    assert [t["external_2"] for t in store.read_tags()] == [True, False]
+    # A file from before the column existed reads as nothing marked.
+    store.extra_tag_flags = ()
+    store.write_tags(rows)
+    store.extra_tag_flags = ("external_2",)
+    assert [t["external_2"] for t in store.read_tags()] == [False, False]
+
+
+def test_the_tag_schema_keeps_the_second_holders_mark(store):
+    from custom_components.bambu_costs import _TAG_SCHEMA
+
+    store.extra_tag_flags = ("external_2",)
+    row = tag("AAA")
+    row["external_2"] = True
+    store.write_tags([row])
+    sensor_row = store.read_tags()[0]
+    kept = _TAG_SCHEMA(dict(sensor_row))
+    assert set(sensor_row) <= set(kept), f"write_tags drops {set(sensor_row) - set(kept)}"
+    assert kept["external_2"] is True
+
+
+def test_a_spool_sits_on_one_holder_at_a_time(store):
+    marks = ("external", "external_2")
+    store.extra_tag_flags = ("external_2",)
+    store.write_tags([tag("AAA", serial_2="BBB"), tag("BBB", serial_2="AAA"), tag("CCC")])
+
+    def held():
+        return [(t["external"], t["external_2"]) for t in store.read_tags()]
+
+    assert store.set_holder("bbb", "external_2", marks) == 2, "both rows of the pair"
+    assert held() == [(False, True), (False, True), (False, False)]
+    assert store.set_holder("CCC", "external", marks) == 1
+    assert held() == [(False, True), (False, True), (True, False)], "the other holder keeps its spool"
+
+    # Moving a spool to the other holder takes it off the one it was on, and
+    # whatever was on the holder it moves to makes way.
+    assert store.set_holder("CCC", "external_2", marks) == 3
+    assert held() == [(False, False), (False, False), (False, True)]
+    assert store.set_holder("CCC", "external_2", marks) == 0, "re-declaring writes nothing"
+
+    # An empty serial clears that holder, and only that one.
+    assert store.set_holder("AAA", "external", marks) == 2
+    assert store.set_holder("", "external_2", marks) == 1
+    assert held() == [(True, False), (True, False), (False, False)]
