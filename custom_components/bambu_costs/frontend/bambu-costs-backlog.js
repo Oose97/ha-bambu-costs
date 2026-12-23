@@ -28,6 +28,8 @@ class BambuCostsBacklog extends HTMLElement {
     this._orderTouched = false;
     this._orderSending = false;
     this._dragging = false;
+    // True while the sensor has no lines to show: not there, or unavailable.
+    this._away = false;
   }
 
   getCardSize() { return 6; }
@@ -48,17 +50,36 @@ class BambuCostsBacklog extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     const server = this._sensorRows();
-    const sig = this._sig(server);
-    const lib = JSON.stringify(this._library());
     if (!this._built) {
-      this._baseSig = sig;
-      this._libSig = lib;
-      this._adopt(server);
+      this._away = !server;
+      this._baseSig = server ? this._sig(server) : null;
+      this._libSig = JSON.stringify(this._library());
+      if (server) this._adopt(server);
       this._render();
       return;
     }
 
+    // The sensor is away — the integration is reloading, Home Assistant is
+    // starting. That is not an empty backlog: what is on screen stays, and
+    // nothing is saved until the sensor is back to be measured against.
+    if (!server) {
+      if (!this._away) {
+        this._away = true;
+        this._status("Waiting for the backlog sensor…");
+      }
+      return;
+    }
     let repaint = false;
+    if (this._away) {
+      this._away = false;
+      this._status("");
+      repaint = true;
+      // What could not be saved meanwhile goes out now.
+      if (this._pending()) this._changed();
+    }
+
+    const sig = this._sig(server);
+    const lib = JSON.stringify(this._library());
     if (sig !== this._baseSig) {
       this._baseSig = sig;
       // Our own save coming back reads the same as what is on screen:
@@ -68,14 +89,17 @@ class BambuCostsBacklog extends HTMLElement {
         this._adopt(server);
         // Often nothing visible moved — the file is merely one edit behind
         // this card — and then the lines are left alone, buttons and all.
-        repaint = JSON.stringify(this._payload(this._rows)) !== before;
+        repaint = repaint || JSON.stringify(this._payload(this._rows)) !== before;
       }
     }
     if (lib !== this._libSig) {
       this._libSig = lib;
       repaint = true;
     }
-    if (!repaint) return;
+    // A redraw that was held back is owed until it happens: the caret leaving
+    // the card normally settles it, and any later update does if that was
+    // missed.
+    if (!repaint && !this._deferred) return;
     // The data is in step either way; only the redraw waits, so a field
     // that has the caret keeps it and a line being dragged stays in hand.
     if (this._editing() || this._dragging) this._deferred = true;
@@ -85,9 +109,18 @@ class BambuCostsBacklog extends HTMLElement {
   // ── data ─────────────────────────────────────────────────────────────────
   _state() { return this._hass && this._hass.states[this._cfg.entity]; }
 
+  // The lines the sensor publishes; null when there is nothing to go by —
+  // no sensor, or one that is unavailable and carries no lines at all.
   _sensorRows() {
     const st = this._state();
-    return (st && st.attributes && st.attributes.data) || [];
+    const data = st && st.attributes && st.attributes.data;
+    return Array.isArray(data) ? data : null;
+  }
+
+  // Anything made here that the file does not have yet.
+  _pending() {
+    return this._orderTouched || this._gone.size > 0
+      || this._rows.some(r => r._touched && this._clean(r.filament));
   }
 
   _library() {
@@ -228,6 +261,15 @@ class BambuCostsBacklog extends HTMLElement {
   async _save() {
     if (this._saving) { this._changed(); return; }
     if (!this._hass) return;
+    // The list is saved whole, so it is only ever saved against a sensor
+    // that says what the file holds. Without one, this card may be showing
+    // less than the file has, and saving would write that over it. The
+    // changes stay marked and go out when the sensor is back.
+    if (!this._sensorRows()) {
+      this._away = true;
+      this._status("Not saved yet: waiting for the backlog sensor", "err");
+      return;
+    }
     // What goes out with this save. An edit made while it is under way is
     // marked afresh and goes out with the next one.
     const sending = this._rows.filter(r => r._touched && this._clean(r.filament));
@@ -488,7 +530,9 @@ class BambuCostsBacklog extends HTMLElement {
     }
     list.innerHTML = this._rows.length
       ? this._rows.map((r, i) => this._rowHtml(r, i)).join("")
-      : `<div class="bbl-empty">Nothing in the backlog. Add the spools that are waiting to be opened.</div>`;
+      : `<div class="bbl-empty">${this._away
+        ? "Waiting for the backlog sensor."
+        : "Nothing in the backlog. Add the spools that are waiting to be opened."}</div>`;
     this._summary();
   }
 

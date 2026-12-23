@@ -298,6 +298,9 @@ entity: sensor.bambu_costs_current_job
 - There is no Save button: every change is written a moment after it is made, and the
   toolbar says so. The list changes from outside as well — an automation taking a
   spool off a line — and the card follows without disturbing a field being typed in.
+- While the sensor is unavailable — Home Assistant starting, the integration
+  reloading — the card keeps what it shows and saves nothing. An edit made meanwhile
+  goes out once the sensor is back.
 - The toolbar counts spools and types; the same spool count is the state of the
   `filament_backlog` [sensor](entities.md#sensors).
 - On a narrow card — a phone, a one-column section — a line takes two rows, so the
