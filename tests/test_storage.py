@@ -657,3 +657,153 @@ def test_a_spool_sits_on_one_holder_at_a_time(store):
     assert store.set_holder("AAA", "external", marks) == 2
     assert store.set_holder("", "external_2", marks) == 1
     assert held() == [(True, False), (True, False), (False, False)]
+
+
+# ── the backlog: spools bought and not opened yet ────────────────────────────
+def test_the_backlog_round_trips_and_keeps_its_ids(store):
+    import os
+
+    from custom_components.bambu_costs.storage import BACKLOG_FIELDS
+
+    assert store.read_backlog() == [], "no file yet is an empty backlog"
+    written = store.write_backlog([
+        {"filament": "  Bambu  PETG Matte ", "color_code": "ffffffff",
+         "color_name": "White (30106)", "quantity": "3"},
+        {"filament": "Bambu PLA Basic", "color_code": "", "quantity": 2.0, "note": "any colour"},
+        {"filament": "", "quantity": 5},
+        {"id": "keepme", "filament": "SUNLU PETG Basic", "color_code": "#d6001c", "quantity": -4},
+    ])
+    assert written == 3, "a line that names no product is dropped"
+    rows = store.read_backlog()
+    assert [(r["filament"], r["color_code"], r["quantity"]) for r in rows] == [
+        ("Bambu PETG Matte", "#FFFFFF", 3),
+        ("Bambu PLA Basic", "", 2),
+        ("SUNLU PETG Basic", "#D6001C", 0),
+    ], "a blank colour stays blank (any colour), and a count never goes below nothing"
+    ids = [r["id"] for r in rows]
+    assert ids[2] == "keepme" and len(set(ids)) == 3 and all(ids)
+    with open(store.backlog_path, encoding="utf-8") as handle:
+        assert handle.readline().strip().split(",") == BACKLOG_FIELDS
+
+    # Saved again in the sensor's shape, every line is still the same line.
+    store.write_backlog(rows)
+    assert [r["id"] for r in store.read_backlog()] == ids
+    assert os.path.exists(store.backlog_path + ".bak")
+
+    # Two lines claiming one id, or an id no button could carry, get new ones.
+    store.write_backlog([
+        {"id": "same", "filament": "A"},
+        {"id": "same", "filament": "B"},
+        {"id": "bad id::x", "filament": "C"},
+    ])
+    ids = [r["id"] for r in store.read_backlog()]
+    assert ids[0] == "same" and len(set(ids)) == 3 and "bad id::x" not in ids
+
+
+def test_a_hand_made_backlog_gets_ids_that_hold(store):
+    with open(store.backlog_path, "w", encoding="utf-8", newline="") as handle:
+        handle.write("id,filament,color_code,color_name,quantity,note\n")
+        handle.write(",Bambu PLA Basic,#00AE42,Green,2,\n")
+        handle.write(",Bambu PLA Basic,#00AE42,Green,1,a second lot\n")
+    first = store.read_backlog()
+    assert [r["id"] for r in store.read_backlog()] == [r["id"] for r in first]
+    assert len({r["id"] for r in first}) == 2, "two lines alike are still two lines"
+    assert store.adjust_backlog(first[1]["id"], -1)["quantity"] == 0
+    assert [(r["id"], r["quantity"]) for r in store.read_backlog()] == [
+        (first[0]["id"], 2), (first[1]["id"], 0)], "the ids are stored now"
+
+
+def test_a_backlog_count_stops_at_nothing(store):
+    store.write_backlog([{"id": "pla", "filament": "Bambu PLA Basic", "quantity": 2}])
+    assert [store.adjust_backlog("pla", -1)["quantity"] for _ in range(3)] == [1, 0, 0]
+    assert store.adjust_backlog("pla", 3)["quantity"] == 3
+    assert store.adjust_backlog("gone", -1) is None
+    assert store.read_backlog()[0]["quantity"] == 3
+
+
+def _lines(*specs):
+    return [
+        {"id": f"l{i}", "filament": name, "color_code": colour, "color_name": "", "quantity": count}
+        for i, (name, colour, count) in enumerate(specs)
+    ]
+
+
+def test_a_new_spool_is_matched_to_its_backlog_line():
+    from custom_components.bambu_costs.storage import backlog_matches
+
+    backlog = _lines(
+        ("Bambu PETG Matte", "#FFFFFF", 3),
+        ("Bambu PETG Matte", "#000000", 2),
+        ("SUNLU PETG Basic", "#FFFFFF", 1),
+        ("bambu petg matte", "", 4),
+        ("Bambu PETG Matte", "#FFFFFF", 0),
+    )
+    found = backlog_matches(backlog, "Bambu PETG Matte", "#ffffffff", "PETG")
+    assert [(m["id"], m["exact"]) for m in found] == [("l0", True), ("l3", True)], \
+        "the line in its colour, then the any-colour line; guesses and empty lines left out"
+    assert found[0]["quantity"] == 3
+    # The brand is not part of the product, either way round.
+    assert backlog_matches(backlog, "PETG Matte", "#000000")[0]["id"] == "l1"
+
+
+def test_a_cloned_tag_is_only_ever_a_guess():
+    from custom_components.bambu_costs.storage import backlog_matches
+
+    backlog = _lines(
+        ("SUNLU PETG HS Matte", "#D6001C", 1),
+        ("SUNLU PETG Basic", "#D6001C", 2),
+        ("SUNLU PLA Matte", "#D6001C", 5),
+        ("SUNLU PETG Basic", "", 9),
+    )
+    # The tag was cloned from a Bambu spool, so that is the product it reports:
+    # only the colour and the material can be trusted, closest name first.
+    found = backlog_matches(backlog, "Bambu PETG Basic", "#D6001C", "PETG")
+    assert [(m["id"], m["exact"]) for m in found] == [("l1", False), ("l0", False)]
+    # Nothing to go on without a colour both sides agree on.
+    assert backlog_matches(backlog, "Bambu PETG Basic", "#123456", "PETG") == []
+    assert backlog_matches([], "Bambu PETG Basic", "#D6001C", "PETG") == []
+
+
+def test_a_spool_is_retired_whole(store):
+    store.write_tags([tag("AAA", serial_2="BBB"), tag("BBB", serial_2="AAA"), tag("CCC")])
+    assert store.set_tag_disabled("bbb") == 2, "both tags of the spool"
+    assert [t["disabled"] for t in store.read_tags()] == [True, True, False]
+    assert store.set_tag_disabled("AAA") == 0, "already retired: nothing is written"
+    assert store.set_tag_disabled("AAA", False) == 2
+    assert not any(t["disabled"] for t in store.read_tags())
+    assert store.set_tag_disabled("") == 0 and store.set_tag_disabled("nope") == 0
+
+
+def test_a_price_is_read_the_way_a_person_types_it():
+    pytest.importorskip("voluptuous")
+    from custom_components.bambu_costs import _SET_PRICE_SCHEMA, _price
+
+    for typed, price in (
+        ("7,11", 7.11), ("7.11", 7.11), (" 7,11 € ", 7.11), ("€7.11", 7.11),
+        ("13", 13.0), ("7,11 eur/kg", 7.11), (8, 8.0), (0, 0.0),
+    ):
+        assert _price(typed) == pytest.approx(price), typed
+    for junk in ("", "abc", "-5", "1.234,56", "7 11", "7,11,2", True, None):
+        with pytest.raises(ValueError):
+            _price(junk)
+    # The service takes the price as text, typed or not: reading it is its
+    # own job, so that a reply it cannot read is an error a script survives.
+    for given in ("99,5", "abc", 13.22):
+        assert _SET_PRICE_SCHEMA({"serial": "AAA", "price": given})["price"] == str(given)
+
+
+def test_the_backlog_services_take_the_sensors_shape(store):
+    from custom_components.bambu_costs import (
+        _ADJUST_BACKLOG_SCHEMA,
+        _SET_DISABLED_SCHEMA,
+        _WRITE_BACKLOG_SCHEMA,
+    )
+
+    store.write_backlog([{"filament": "Bambu PLA Basic", "color_code": "#00AE42",
+                          "color_name": "Green", "quantity": 2, "note": "n"}])
+    row = store.read_backlog()[0]
+    kept = _WRITE_BACKLOG_SCHEMA({"rows": [dict(row, junk=1)]})["rows"][0]
+    assert set(row) <= set(kept) and "junk" not in kept, "a card save drops nothing it was given"
+    assert _ADJUST_BACKLOG_SCHEMA({"id": "abc"})["delta"] == -1, "a button takes one off"
+    assert _ADJUST_BACKLOG_SCHEMA({"id": "abc", "delta": "2"})["delta"] == 2
+    assert _SET_DISABLED_SCHEMA({"serial": "AAA"})["disabled"] is True

@@ -193,7 +193,57 @@
         },
         "price": {
           "name": "Price",
-          "description": "New price per kilogram."
+          "description": "New price per kilogram. A decimal comma and a currency sign are accepted, so a typed reply can be passed straight in."
+        }
+      }
+    },
+    "set_tag_disabled": {
+      "name": "Disable a spool",
+      "description": "Retire the spool carrying a serial number, or bring it back. A spool is retired whole: both of its tags move together.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Only needed with several entries."
+        },
+        "serial": {
+          "name": "Serial",
+          "description": "Either RFID serial of the spool."
+        },
+        "disabled": {
+          "name": "Disabled",
+          "description": "On to retire the spool (the default), off to bring it back."
+        }
+      }
+    },
+    "write_backlog": {
+      "name": "Write backlog",
+      "description": "Replace the whole filament backlog: the spools bought and not opened yet, one line per type. The previous file is kept as backlog.csv.bak.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Only needed with several entries."
+        },
+        "rows": {
+          "name": "Rows",
+          "description": "List of lines: id, filament, color_code, color_name, quantity, note. A line without an id is new; a blank color_code means any colour."
+        }
+      }
+    },
+    "adjust_backlog": {
+      "name": "Adjust a backlog line",
+      "description": "Take a spool off one backlog line, or put some on. The count stops at zero.",
+      "fields": {
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Only needed with several entries."
+        },
+        "id": {
+          "name": "Line ID",
+          "description": "The line's id, as the backlog sensor and the new-spool event give it."
+        },
+        "delta": {
+          "name": "Change",
+          "description": "How many spools to add; a negative number takes them off. Defaults to -1."
         }
       }
     },

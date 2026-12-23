@@ -270,6 +270,38 @@ type: custom:bambu-costs-printing-now
 entity: sensor.bambu_costs_current_job
 ```
 
+## Filament backlog
+
+`custom:bambu-costs-backlog` — the spools bought and not opened yet, counted per type.
+
+- One line per **type**: a product and a colour with a count. No price — the same
+  filament is bought at different times for different money, so the price is asked for
+  when a spool is loaded ([how](filament.md#asking-on-the-phone)).
+- **+ From library** lists every product and colour the tag library knows, with a
+  filter, how many spools of each are open and how many the backlog already holds.
+  Picking one adds a line — or one more to the line that is already there — and the
+  list stays open for the next pick.
+- **+ New type** adds an empty line for a filament the library has never seen. Name it
+  the way the spool's tag will and a loaded spool
+  [finds its line](filament.md#matching-a-loaded-spool-to-its-line).
+- **−** and **+** count a line down and up, and the number between them can be typed.
+  A line at 0 stays, greyed — "none left" is worth seeing. **✕** removes a line, asking
+  first when it still counts something.
+- The swatch picks the colour; **any colour** clears it. Such a line stands for every
+  colour of its product: the mixed box that is not worth a line each.
+- **N open** beside a line is how many spools of that type the tag library has that
+  are not disabled — what is in use, next to what is waiting.
+- There is no Save button: every change is written a moment after it is made, and the
+  toolbar says so. The list changes from outside as well — an automation taking a
+  spool off a line — and the card follows without disturbing a field being typed in.
+- The toolbar counts spools and types; the same spool count is the state of the
+  `filament_backlog` [sensor](entities.md#sensors).
+
+```yaml
+type: custom:bambu-costs-backlog
+entity: sensor.bambu_costs_filament_backlog
+```
+
 ## Cost calculator
 
 `custom:bambu-costs-calculator` — manual quote: filament, runtime, margin, VAT. Paired

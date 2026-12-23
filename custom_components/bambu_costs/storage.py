@@ -8,14 +8,17 @@ or quotes are handled by the writer instead of being stripped at the call site.
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+import uuid
 from typing import Any
 
-from .const import COVERS_DIR, JOBS_FILE, OVERLAY_FILE, TAGS_FILE
+from .const import BACKLOG_FILE, COVERS_DIR, JOBS_FILE, OVERLAY_FILE, TAGS_FILE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,6 +68,16 @@ JOB_FIELDS = [
     # finish drifted from the plan. Blank for jobs logged before it existed.
     "finish_estimate",
 ]
+
+
+# The backlog: spools bought and not opened yet, one line per type. There is
+# no price column on purpose — a type is bought at different times for
+# different money, so the price belongs to the spool and is asked for when
+# it is loaded. ``id`` is a short stable handle a notification button can
+# carry; ``color_code`` may be blank, meaning any colour of that product.
+BACKLOG_FIELDS = ["id", "filament", "color_code", "color_name", "quantity", "note"]
+
+_BACKLOG_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 # What a second-serial cell says when the spool has only one tag. Typed by
@@ -119,6 +132,86 @@ def as_float(value: Any, default: float = 0.0) -> float:
         return float(text)
     except ValueError:
         return default
+
+
+def as_count(value: Any) -> int:
+    """A quantity read leniently: whole, and never below nothing."""
+    return max(0, int(round(as_float(value))))
+
+
+def _one_line(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def backlog_colour(value: Any) -> str:
+    """A backlog line's colour: #RRGGBB, or blank for any colour."""
+    return normalise_colour(value) if str(value or "").strip() else ""
+
+
+def backlog_matches(
+    backlog: list[dict[str, Any]],
+    filament: Any,
+    color_code: Any = "",
+    material: Any = "",
+) -> list[dict[str, Any]]:
+    """The backlog lines a spool could have come from, best first.
+
+    A line is *exact* when it names the same product (the brand left off
+    the way :func:`minimal_filament` does) in the same colour, or in any
+    colour. When there is an exact line, only exact lines are returned.
+
+    Without one, lines of the same colour that share the spool's material
+    are offered as guesses, closest name first. That is for spools whose
+    tag does not say what they are: a third-party spool wearing a cloned
+    tag reports the product the tag was cloned from, so only the colour
+    and the material can be trusted. A guess is marked ``exact: False``
+    so nothing acts on it without asking.
+
+    Lines with nothing left are never returned.
+    """
+    wanted = minimal_filament(filament).lower()
+    words = set(wanted.split())
+    colour = backlog_colour(color_code)
+    polymer = _one_line(material).lower()
+
+    found: list[tuple[int, int, int, dict[str, Any]]] = []
+    for order, line in enumerate(backlog):
+        if as_count(line.get("quantity")) <= 0:
+            continue
+        line_colour = backlog_colour(line.get("color_code"))
+        if line_colour and colour and line_colour != colour:
+            continue
+        name = minimal_filament(line.get("filament")).lower()
+        shared = len(words & set(name.split()))
+        exact = bool(wanted) and name == wanted
+        if not exact:
+            # A guess needs the colour to agree outright, and the material.
+            if not (line_colour and colour):
+                continue
+            if polymer:
+                if polymer not in name.split():
+                    continue
+            elif not shared:
+                continue
+        found.append(
+            (
+                0 if exact else 1,
+                -(shared + (1 if line_colour else 0)),
+                order,
+                {
+                    "id": line.get("id", ""),
+                    "filament": line.get("filament", ""),
+                    "color_code": line_colour,
+                    "color_name": line.get("color_name", ""),
+                    "quantity": as_count(line.get("quantity")),
+                    "exact": exact,
+                },
+            )
+        )
+    found.sort(key=lambda item: item[:3])
+    if found and found[0][0] == 0:
+        found = [item for item in found if item[0] == 0]
+    return [item[3] for item in found[:3]]
 
 
 def minimal_filament(name: Any) -> str:
@@ -211,6 +304,7 @@ class BambuCostsStore:
         self.jobs_path = os.path.join(root, JOBS_FILE)
         self.overlay_path = os.path.join(root, OVERLAY_FILE)
         self.covers_path = os.path.join(root, COVERS_DIR)
+        self.backlog_path = os.path.join(root, BACKLOG_FILE)
         # True/false tag columns beyond TAG_FIELDS. None, unless the printer
         # has two hotends: dual_nozzle.py then names the second external
         # holder's mark here.
@@ -335,6 +429,24 @@ class BambuCostsStore:
             # Either side of the spool identifies it.
             if wanted in self._serials(tag):
                 tag["cost_per_kg"] = price
+                changed += 1
+        if changed:
+            self.write_tags(tags)
+        return changed
+
+    def set_tag_disabled(self, serial: str, disabled: bool = True) -> int:
+        """Disable (or enable) the spool carrying this serial.
+
+        A spool is retired whole, so a pair's two rows move together,
+        matched the way a price push matches. Returns the number of rows
+        that changed; nothing is written when none did.
+        """
+        tags = self.read_tags()
+        wanted = serial.strip().lower()
+        changed = 0
+        for tag in tags:
+            if wanted and wanted in self._serials(tag) and bool(tag.get("disabled")) != disabled:
+                tag["disabled"] = disabled
                 changed += 1
         if changed:
             self.write_tags(tags)
@@ -592,6 +704,93 @@ class BambuCostsStore:
             return None
         self.write_tags(tags)
         return changed
+
+    # ── backlog ──────────────────────────────────────────────────────────────
+    def read_backlog(self) -> list[dict[str, Any]]:
+        """The spools waiting to be opened, one line per type.
+
+        A file that does not exist yet is an empty backlog. A line written
+        by hand without an id gets one derived from what it names, so the
+        handle stays the same from one read to the next until a write
+        stores it.
+        """
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in self._read_rows(self.backlog_path, BACKLOG_FIELDS):
+            filament = _one_line(raw.get("filament"))
+            if not filament:
+                continue
+            colour = backlog_colour(raw.get("color_code"))
+            item_id = str(raw.get("id") or "").strip()
+            if not _BACKLOG_ID.match(item_id) or item_id in seen:
+                item_id = self._derived_backlog_id(filament, colour, seen)
+            seen.add(item_id)
+            rows.append(
+                {
+                    "id": item_id,
+                    "filament": filament,
+                    "color_code": colour,
+                    "color_name": _one_line(raw.get("color_name")),
+                    "quantity": as_count(raw.get("quantity")),
+                    "note": _one_line(raw.get("note")),
+                }
+            )
+        return rows
+
+    @staticmethod
+    def _derived_backlog_id(filament: str, colour: str, seen: set[str]) -> str:
+        base = hashlib.blake2s(f"{filament.lower()}|{colour}".encode(), digest_size=4).hexdigest()
+        item_id, extra = base, 1
+        while item_id in seen:
+            extra += 1
+            item_id = f"{base}{extra}"
+        return item_id
+
+    def write_backlog(self, rows: list[dict[str, Any]]) -> int:
+        """Replace the whole backlog, keeping the previous copy as .bak.
+
+        A line without a usable id is new and is given one; a line with no
+        product named is dropped. A line counted down to nothing is kept:
+        "none left" is worth seeing, and deleting a line is a deliberate act.
+        """
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            filament = _one_line(row.get("filament"))
+            if not filament:
+                continue
+            item_id = str(row.get("id") or "").strip()
+            while not _BACKLOG_ID.match(item_id) or item_id in seen:
+                item_id = uuid.uuid4().hex[:8]
+            seen.add(item_id)
+            out.append(
+                {
+                    "id": item_id,
+                    "filament": filament,
+                    "color_code": backlog_colour(row.get("color_code")),
+                    "color_name": _one_line(row.get("color_name")),
+                    "quantity": str(as_count(row.get("quantity"))),
+                    "note": _one_line(row.get("note")),
+                }
+            )
+        self._backup(self.backlog_path)
+        self._write_rows(self.backlog_path, BACKLOG_FIELDS, out)
+        return len(out)
+
+    def adjust_backlog(self, item_id: str, delta: int) -> dict[str, Any] | None:
+        """Add to (or take from) one line's count; None for an unknown line.
+
+        The count stops at nothing: taking a spool off a line that has none
+        left is not an error worth failing a notification button over.
+        """
+        rows = self.read_backlog()
+        wanted = str(item_id or "").strip()
+        for row in rows:
+            if row["id"] == wanted:
+                row["quantity"] = max(0, row["quantity"] + int(delta))
+                self.write_backlog(rows)
+                return row
+        return None
 
     # ── jobs ─────────────────────────────────────────────────────────────────
     def read_jobs(self, limit: int = 200) -> list[dict[str, Any]]:

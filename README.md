@@ -27,9 +27,13 @@ slots are free-form, so any AMS layout — or none — works.
   `[FAILED]` ([details](docs/entities.md#logging-a-finished-job)).
 - **Spools scan themselves in**: loading an unknown tag appends a library row, named
   from Bambu's colour palette, ready for you to price.
-- **Four cards** — tag library editor, print history, a live *Printing now* view whose
-  edits become the logged row, and a quote calculator — registered automatically, no
-  resource wrangling.
+- **A backlog for the shelf**: the spools bought and not opened yet, counted per type.
+  A new spool and a spool that runs out mid-print are announced as events, so a
+  notification can ask what the spool cost, take it off the backlog, or offer to
+  disable the empty one ([details](docs/filament.md#the-backlog-spools-not-opened-yet)).
+- **Five cards** — tag library editor, print history, a live *Printing now* view whose
+  edits become the logged row, the filament backlog, and a quote calculator —
+  registered automatically, no resource wrangling.
 - **No automations required** — logging, meter snapshots, slot prices, durations and
   idle tracking are the integration's own job. The ones worth adding are notifications,
   and the [Automations](#automations) section has them ready to paste.
@@ -77,13 +81,16 @@ Go to [Entities & services](docs/entities.md) for more details.
 
 - Sensors for the live breakdown, session filament and power cost, cost rate, lifetime
   totals (including a `utility_meter`-ready one), the tag library with its spool
-  counts, and the job log.
+  counts, the filament backlog, and the job log.
 - Writable numbers for every price, marker and total; a switch choosing camera photos
   over the slicer's render for job covers, and a maintenance-mode switch that logs
   upkeep runs as electricity only.
 - Services to log a job with overrides, edit or delete log rows, log a failed print
-  with explicit figures, write the tag library, set a tag's price, sync slot prices,
-  and import legacy CSVs. **No automations required** — finished jobs log themselves.
+  with explicit figures, write the tag library, set a tag's price, disable a spool,
+  count the backlog up and down, sync slot prices, and import legacy CSVs.
+  **No automations required** — finished jobs log themselves.
+- One event, `bambu_costs_event`, for a spool loaded for the first time and for a spool
+  that ran out mid-print.
 
 ### Electricity costing
 
@@ -118,6 +125,12 @@ Go to [Filament pricing](docs/filament.md) for more details.
   gets a spool, a price and a job row of its own, and a job's filament is put together
   from both hotends. It is a switch of its own, so no other printer is affected. See
   [dual-hotend printers](docs/filament.md#dual-hotend-printers).
+- The backlog counts the spools waiting to be opened, per product and colour and
+  without a price — that is asked for when a spool is loaded. A new spool's event
+  carries the backlog lines it could have come from; a spool that runs out mid-print is
+  named from the tray's last reading, minutes before the printer reports it. See
+  [the backlog](docs/filament.md#the-backlog-spools-not-opened-yet) and
+  [events](docs/filament.md#events-a-new-spool-a-spool-that-ran-out).
 
 ### Cards
 
@@ -133,8 +146,10 @@ Go to [Cards](docs/cards.md) for more details.
 - **Printing now** — the running job as the row it will be logged as: name, filament
   lines and costs editable mid-print, measured values read-only, and the edits are
   what the finished job logs. Survives restarts; reset takes it all back.
+- **Filament backlog** — the spools not opened yet, one line per type with a count:
+  picked from the library or typed in, counted with − and +, saved as you go.
 - **Cost calculator** — quotes from your real spool prices plus runtime, margin and
-  VAT. All four register themselves as Lovelace resources.
+  VAT. All five register themselves as Lovelace resources.
 - **Visual editor** — every card is set up from the dashboard's own card editor: entity
   picker, rate, margin, VAT, page size and currency as form fields, no YAML to write.
 
@@ -142,7 +157,7 @@ Go to [Cards](docs/cards.md) for more details.
 
 Go to [Data on disk](docs/data.md) for more details.
 
-- Two CSVs and the cover images per entry, under `config/bambu_costs/`; hand-editable,
+- Three CSVs and the cover images per entry, under `config/bambu_costs/`; hand-editable,
   headerless files tolerated, `.bak` written before any whole-file save.
 - Bulky attributes are excluded from the recorder automatically.
 
@@ -169,11 +184,11 @@ Go to [Releasing](docs/releasing.md) for more details.
 ## Automations
 
 None are required — logging, snapshots, slot prices and idle tracking are the
-integration's own job. But everything it writes is a clean trigger. The job log and tag
-library sensors hold their **row count** as state, so "the count went up" is the
-signal that a job was logged or a spool was scanned — better than triggering on the
-printer's finish transition, because the row is already written when it fires, aborted
-prints never trigger it, and the once-per-job guard comes free.
+integration's own job. But everything it writes is a clean trigger. The job log sensor
+holds its **row count** as state, so "the count went up" is the signal that a job was
+logged — better than triggering on the printer's finish transition, because the row is
+already written when it fires, aborted prints never trigger it, and the once-per-job
+guard comes free. Spools have an event of their own.
 
 **Notify when a job is logged**, with its real figures:
 
@@ -201,27 +216,31 @@ actions:
 mode: single
 ```
 
-**Remind to price a newly scanned spool** — scanned rows start at price 0:
+**Remind to price a newly loaded spool** — a spool the library has never seen is
+announced as an event, and its row starts at price 0:
 
 ```yaml
-alias: "Printer: new spool scanned"
+alias: "Printer: new spool loaded"
 triggers:
-  - trigger: state
-    entity_id: sensor.bambu_costs_tag_library
-    not_from: ["unknown", "unavailable"]
-    not_to: ["unknown", "unavailable"]
-conditions:
-  - condition: template
-    value_template: "{{ (trigger.to_state.state | int(0)) > (trigger.from_state.state | int(0)) }}"
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: new_spool
 actions:
   - variables:
-      tag: "{{ state_attr('sensor.bambu_costs_tag_library', 'data') | last }}"
+      spool: "{{ trigger.event.data }}"
   - action: notify.notify
     data:
-      title: New spool scanned
-      message: "{{ tag.filament }} · {{ tag.color_name }} — set its price in the tags card"
-mode: single
+      title: "New spool in {{ spool.slot }}"
+      message: "{{ spool.filament }} · {{ spool.color_name }} — set its price in the tags card"
+mode: queued
 ```
+
+The same event can do better than remind: with the phone app's reply action the
+notification *asks* for the price and stores the answer, takes the spool off the
+[backlog](docs/filament.md#the-backlog-spools-not-opened-yet), and a second event
+offers to disable a spool that ran out mid-print. That automation is ready to paste
+under [Asking on the phone](docs/filament.md#asking-on-the-phone).
 
 Other worthwhile triggers: `numeric_state` on the **cost rate** or **last idle cost**
 (the printer left running expensively), a threshold on a `utility_meter` fed by the
@@ -230,7 +249,7 @@ Other worthwhile triggers: `numeric_state` on the **cost rate** or **last idle c
 
 ## Not part of the integration
 
-- **A dashboard.** The three cards are provided — where they go is yours to decide.
+- **A dashboard.** The cards are provided — where they go is yours to decide.
 - **Automatic pricing for untagged spools.** RFID tags are the primary data source: a
   tagged spool prices its slot by itself, and that is the workflow this integration is
   built around. Untagged spools still work, per AMS slot — set the slot's price number

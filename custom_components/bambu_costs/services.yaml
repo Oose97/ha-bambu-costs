@@ -42,6 +42,54 @@ set_tag_price:
           step: 0.01
           mode: box
 
+set_tag_disabled:
+  fields:
+    entry_id:
+      required: false
+      selector:
+        text:
+    serial:
+      required: true
+      example: 8CDFFF0100000100
+      selector:
+        text:
+    disabled:
+      required: false
+      default: true
+      selector:
+        boolean:
+
+write_backlog:
+  fields:
+    entry_id:
+      required: false
+      selector:
+        text:
+    rows:
+      required: true
+      selector:
+        object:
+
+adjust_backlog:
+  fields:
+    entry_id:
+      required: false
+      selector:
+        text:
+    id:
+      required: true
+      example: 3f9a1c0e
+      selector:
+        text:
+    delta:
+      required: false
+      default: -1
+      selector:
+        number:
+          min: -100
+          max: 100
+          mode: box
+
 set_external_spool:
   fields:
     entry_id:

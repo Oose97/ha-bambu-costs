@@ -1,4 +1,4 @@
-# Entities and services
+# Entities, services and events
 
 Everything the integration creates for one config entry. `<name>` is the entry's
 slug — `bambu_costs` by default. If the device is assigned to an area, entities
@@ -16,6 +16,7 @@ are possible shapes in one install.
 | `sensor.<name>_tag_library` | Your filament tag library. State is the row count; `data` holds the rows. On a dual-nozzle printer `holders` lists the two external holders: the spool declared on each, and whether the printer reports one there. |
 | `sensor.<name>_spools` | Distinct spools in the library — a paired spool's two rows count as one, however the pairing is recorded. |
 | `sensor.<name>_active_spools` | The same count without the disabled spools. A pair with one side still enabled counts as active. |
+| `sensor.<name>_filament_backlog` | The [backlog](filament.md#the-backlog-spools-not-opened-yet): spools bought and not opened yet. State is how many there are; `data` holds the lines, `types` counts the lines that still have a spool, and `library_types` lists the products and colours of the tag library with how many of each are open. |
 | `sensor.<name>_cost_rate` | What the machine is costing per hour right now — power × price. |
 | `sensor.<name>_cost_total` | **Electricity only.** Everything it has cost to run, printing or idle. Restored across restarts. |
 | `sensor.<name>_total_spend` | **The whole bill** — filament, electricity and standby. Metering source; see [Costs per month](costing.md#costs-per-month). |
@@ -76,7 +77,10 @@ Plain writable numbers. Set them by hand in the UI or from an automation with
 | `bambu_costs.update_current_job` | Stores edits for the job printing now — only the touched fields, applied when the job is logged, cleared when a new one starts. `clear: true` drops them. The Printing-now card's save path. |
 | `bambu_costs.write_jobs` | Applies edited log rows, matched into the file by the timestamp they were loaded with; a row carrying `delete: true` is removed instead. Previous file kept as `jobs.csv.bak`. |
 | `bambu_costs.write_tags` | Replaces the tag library. Previous file kept as `tags.csv.bak`. |
-| `bambu_costs.set_tag_price` | Updates the price on every tag with a given RFID serial. |
+| `bambu_costs.set_tag_price` | Updates the price on every tag with a given RFID serial. The price may arrive the way a person types it — `7.11`, `7,11`, `7,11 €` — so a notification reply can be passed straight in. Returns how many rows `changed`, the `price` as it was understood, and the spool's `filament` and `color_name`. |
+| `bambu_costs.set_tag_disabled` | Disables the spool carrying a given RFID serial, both tags of a pair together; `disabled: false` enables it again. Returns how many rows `changed`, and the spool's `filament` and `color_name`. |
+| `bambu_costs.write_backlog` | Replaces the [backlog](filament.md#the-backlog-spools-not-opened-yet). Previous file kept as `backlog.csv.bak`. The backlog card's save path. |
+| `bambu_costs.adjust_backlog` | Adds `delta` — −1 unless given — to one backlog line's count, the line named by its `id`. The count stops at 0. Returns the new `quantity`, and the line's `filament` and `color_name`. |
 | `bambu_costs.set_external_spool` | Declares the library spool (by RFID serial) sitting on the external holder: every job's External row is then priced and named from it, and the default price follows its library price. An empty serial clears the declaration. On a [dual-nozzle printer](filament.md#dual-hotend-printers) `holder` names which of the two holders is meant: `1` the right hotend's (the default), `2` the left one's. |
 | `bambu_costs.refresh` | Re-reads the CSVs from disk. |
 | `bambu_costs.sync_slot_prices` | Copies the loaded spool's tag price into each slot's price number. |
@@ -122,3 +126,15 @@ A resume is not a new job: coming back from a pause, or from a failure the print
 recovered out of, leaves the meters and the duration where they were. The job's length is
 measured live; the printer's own start/end time sensors are only a fallback for a job
 whose start Home Assistant never saw.
+
+## Events
+
+One event, `bambu_costs_event`, told apart by its `type`:
+
+| `type` | Fired when |
+| --- | --- |
+| `new_spool` | A tag the library had never seen was loaded. Carries the spool, its price (0 until one is set), the last price paid for the same filament, and the backlog lines it could have come from. |
+| `spool_ran_out` | The tray a print was feeding from went empty. Carries the spool as it was just before, and whether the library has it and has it enabled. |
+
+The fields, and an automation that turns the two into questions on the phone, are in
+[Events](filament.md#events-a-new-spool-a-spool-that-ran-out).

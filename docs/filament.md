@@ -22,6 +22,11 @@ the product name and colour but never a price, so the row starts at **0** — wh
 as "no price of its own" — and an `INFO` line in the log tells you to set it in the tags
 card.
 
+The first load is also announced on the event bus, as a
+[`new_spool` event](#events-a-new-spool-a-spool-that-ran-out): the hook for a
+notification that asks for the price on the spot, instead of leaving the 0 to be found
+later.
+
 The AMS is what makes this automatic, not what makes it possible: rows can also be added
 by hand with **+ Row** in the tags card. If you can read a tag's UID some other way — a
 phone's NFC reader will do — type it into the serial column and the spool prices itself
@@ -247,6 +252,47 @@ now, so the switch writes the tray's estimate immediately — and the next inven
 reading overwrites it. The cloud stays the source of truth either way. A tray that
 does not know (a spool without usable tag data reports −1) writes nothing.
 
+## The backlog: spools not opened yet
+
+The library holds the spools the printer has seen. The backlog holds the ones it has
+not: what is waiting on the shelf, counted **per type**. A line is a product and a
+colour with a count, so three sealed spools of one filament are one line reading 3.
+
+A line carries no price, on purpose. The same filament is bought at different times for
+different money, so the price belongs to the spool rather than the type, and is asked
+for when the spool is loaded (see [asking on the phone](#asking-on-the-phone)). What a
+line does carry:
+
+- the **product** — picked from what the library already knows, or typed in for a
+  filament it has never seen. The name is free text; the closer it is to what the
+  spool's tag will report, the surer a loaded spool finds its line;
+- the **colour**, or none: a line without a colour stands for *any colour* of its
+  product, for the mixed box that is not worth a line each;
+- the **count**. A line counted down to 0 stays — "none left" is worth seeing, and
+  removing a line is a deliberate act;
+- a free-text **note**.
+
+The [backlog card](cards.md#filament-backlog) is where it is kept. The number of spools
+is also the state of the `filament_backlog` [sensor](entities.md#sensors), ready for a
+badge or a running-low automation, and on disk it is `backlog.csv` beside the other
+files.
+
+### Matching a loaded spool to its line
+
+When a spool is loaded for the first time, the backlog lines it could have come from
+travel with the `new_spool` event, best first:
+
+- A line is **exact** when it names the same product — brand aside, so `Bambu PETG HF`
+  and `PETG HF` are one product — in the same colour, or in any colour. When there is
+  an exact line, only exact lines are offered.
+- Otherwise, lines of the **same colour whose name carries the spool's material** are
+  offered as *guesses*, marked `exact: false`. That is for a spool whose tag does not
+  say what it is: a third-party spool wearing a cloned tag reports the product the tag
+  was cloned from, so the colour and the material are all that can be trusted.
+
+A line with nothing left is never offered, and nothing is ever taken off a line by
+itself: the event carries candidates, and an automation — or you — decides.
+
 ## When a spool runs out mid-print
 
 A spool that empties part-way through a job gets replaced, and the replacement is
@@ -265,6 +311,159 @@ The memory is per print — a new job starts from what is actually loaded — an
 ever fills a gap. A slot whose tag still reads is priced live as always, a slot that
 never had a tag keeps using its own price number, and swapping in a *different tagged*
 spool prices from that new tag rather than the memory.
+
+The moment itself is announced, too. A spool that runs out does it in a recognisable
+way: the tray the print was feeding from, holding a tagged spool a moment ago, reads
+**empty** while the print is still running. That shows minutes before the printer says
+anything — the filament already in the tube keeps the print going — and it is the last
+moment the spool can be named, because the tray's new reading has no tag left. So the
+spool is named from the reading before, and a
+[`spool_ran_out` event](#events-a-new-spool-a-spool-that-ran-out) is fired: the hook
+for a notification offering to disable the spool in the library.
+
+Only a tray that was the one feeding, or that the AMS had within 5 % of empty, counts.
+A spool lifted out of a slot the print is not using is neither, and says nothing about
+being empty. Each spool is announced once, however its tray flickers on the way there.
+
+## Events: a new spool, a spool that ran out
+
+Both arrive as one event, `bambu_costs_event`, told apart by its `type` — the shape the
+printer integration's own event has, so an automation reads the two the same way.
+
+### `new_spool`
+
+A tag the library had never seen was loaded: a row was added for it, or a row seeded
+from the cloud inventory claimed it. The second side of a spool the library already
+knows pairs up instead, and is not announced.
+
+| Field | What it holds |
+| --- | --- |
+| `entry_id` | The config entry — to pass back to a service when more than one printer is set up. |
+| `slot` | The label of the slot it was loaded into. |
+| `serial` | The tag's serial: what `set_tag_price` and `set_tag_disabled` take. |
+| `filament`, `color_name`, `color_code`, `material` | What was loaded, as the library row has it. |
+| `price` | The row's price per kg — 0 for a spool that has none yet. |
+| `last_price` | What the library last paid for the same product in the same colour, 0 when it never has: a reminder to show beside the question. |
+| `backlog` | Up to three [backlog lines](#matching-a-loaded-spool-to-its-line) the spool could have come from, best first, each with `id`, `filament`, `color_code`, `color_name`, `quantity` and `exact`. |
+
+### `spool_ran_out`
+
+The tray a print was feeding from went empty.
+
+| Field | What it holds |
+| --- | --- |
+| `entry_id`, `slot`, `serial` | As above — the serial is the one the tray reported before it emptied. |
+| `filament`, `color_name`, `color_code` | The spool, from its library row; from the tray's last reading for a spool the library does not have. |
+| `known` | Whether the library has the spool. |
+| `disabled` | Whether it is disabled already. An offer to disable only makes sense for a known, enabled one. |
+| `job` | The job that was printing. |
+| `backlog` | The exact [backlog lines](#matching-a-loaded-spool-to-its-line) of the same type: more of it waiting on the shelf. |
+
+### Asking on the phone
+
+One automation covers the three questions worth asking: what a new spool cost, whether
+it came out of the backlog, and whether a spool that ran out should be disabled. It is
+written for the Android Companion app, where an action named `REPLY` opens a text field
+and the event that comes back carries the notification's `tag` — which is how the
+answer finds its spool. Change `notify.mobile_app_your_phone` to your own.
+
+```yaml
+alias: "Printer: filament questions"
+mode: parallel
+triggers:
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: new_spool
+    id: new_spool
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: spool_ran_out
+    id: ran_out
+  - trigger: event
+    event_type: mobile_app_notification_action
+    id: answer
+variables:
+  spool: "{{ trigger.event.data }}"
+  answer: "{{ trigger.event.data.action | default('') if trigger.id == 'answer' else '' }}"
+  tag: "{{ trigger.event.data.tag | default('') if trigger.id == 'answer' else '' }}"
+actions:
+  - choose:
+      # A new spool: what did it cost, and did it come out of the backlog?
+      - conditions: "{{ trigger.id == 'new_spool' }}"
+        sequence:
+          - if: "{{ spool.price == 0 }}"
+            then:
+              - action: notify.mobile_app_your_phone
+                data:
+                  title: "New spool in {{ spool.slot }}"
+                  message: >-
+                    {{ spool.filament }} {{ spool.color_name }}: what did it cost per kg?
+                    {% if spool.last_price > 0 %}The last one was {{ spool.last_price }}.{% endif %}
+                  data:
+                    tag: "filament_price::{{ spool.serial }}"
+                    actions:
+                      - action: REPLY
+                        title: Enter the price
+          - if: "{{ spool.backlog | count > 0 }}"
+            then:
+              - action: notify.mobile_app_your_phone
+                data:
+                  title: Out of the backlog?
+                  message: >-
+                    {{ spool.backlog[0].quantity }} × {{ spool.backlog[0].filament }}
+                    {{ spool.backlog[0].color_name }} waiting. Take one off?
+                  data:
+                    tag: "backlog_take::{{ spool.serial }}"
+                    actions:
+                      - action: "BACKLOG_TAKE::{{ spool.backlog[0].id }}"
+                        title: Take one off
+      # A spool ran out: offer to disable it, if there is one to disable.
+      - conditions: "{{ trigger.id == 'ran_out' and spool.known and not spool.disabled }}"
+        sequence:
+          - action: notify.mobile_app_your_phone
+            data:
+              title: "Spool ran out in {{ spool.slot }}"
+              message: "{{ spool.filament }} {{ spool.color_name }}, printing {{ spool.job }}."
+              data:
+                tag: "spool_ran_out::{{ spool.serial }}"
+                actions:
+                  - action: "SPOOL_DISABLE::{{ spool.serial }}"
+                    title: Disable it
+      # The answers. Every notification button in the house arrives here, so
+      # each is checked for being one of ours before anything is done.
+      - conditions: "{{ answer == 'REPLY' and (tag | string).startswith('filament_price::') }}"
+        sequence:
+          - action: bambu_costs.set_tag_price
+            data:
+              serial: "{{ tag.split('::')[1] }}"
+              price: "{{ trigger.event.data.reply_text }}"
+      - conditions: "{{ (answer | string).startswith('BACKLOG_TAKE::') }}"
+        sequence:
+          - action: bambu_costs.adjust_backlog
+            data:
+              id: "{{ answer.split('::')[1] }}"
+      - conditions: "{{ (answer | string).startswith('SPOOL_DISABLE::') }}"
+        sequence:
+          - action: bambu_costs.set_tag_disabled
+            data:
+              serial: "{{ answer.split('::')[1] }}"
+```
+
+The price is taken the way it is typed: `7.11`, `7,11` and `7,11 €` are the same
+price. A reply that is not a price is refused by the service — the automation's trace
+shows it — and the spool keeps its 0. Only the first backlog candidate is offered
+here; the event carries up to three, and `exact` says whether one is a certainty or a
+guess. With more than one printer set up, the three services need the `entry_id` the
+event carries as well: put it in the tag and the button ids beside the serial.
+
+To have the phone confirm what was stored, give the calls a `response_variable`: each
+of the three services answers with the names of what it changed, and `set_tag_price`
+with the price as it understood it. The refusal of an unreadable price is an ordinary
+service error rather than a malformed call, so `continue_on_error: true` gets the
+automation past it — the answer is then simply missing, which is the cue for a "could
+not read that" instead.
 
 ## Surviving a restart mid-print
 

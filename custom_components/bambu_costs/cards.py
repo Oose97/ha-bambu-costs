@@ -28,6 +28,7 @@ CARD_FILES = (
     "bambu-costs-jobs-table.js",
     "bambu-costs-calculator.js",
     "bambu-costs-printing-now.js",
+    "bambu-costs-backlog.js",
 )
 
 _PATHS_DONE = f"{DOMAIN}_static_paths"
