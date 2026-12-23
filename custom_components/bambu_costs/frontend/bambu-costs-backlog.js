@@ -20,6 +20,14 @@ class BambuCostsBacklog extends HTMLElement {
     this._timer = null;
     this._nextKey = 1;
     this._built = false;
+    // The order of the lines is theirs to choose, the way the tags editor's
+    // is: a handle to drag with a mouse, arrow buttons under a finger.
+    this._mode = (window.matchMedia && window.matchMedia("(pointer: coarse)").matches)
+      ? "arrows" : "drag";
+    // An order made here that has not reached the file yet.
+    this._orderTouched = false;
+    this._orderSending = false;
+    this._dragging = false;
   }
 
   getCardSize() { return 6; }
@@ -69,8 +77,8 @@ class BambuCostsBacklog extends HTMLElement {
     }
     if (!repaint) return;
     // The data is in step either way; only the redraw waits, so a field
-    // that has the caret keeps it.
-    if (this._editing()) this._deferred = true;
+    // that has the caret keeps it and a line being dragged stays in hand.
+    if (this._editing() || this._dragging) this._deferred = true;
     else this._paint();
   }
 
@@ -138,16 +146,19 @@ class BambuCostsBacklog extends HTMLElement {
   // follows the file, even while another field has the caret: otherwise the
   // next save would quietly put an old count back. Only a line with an edit
   // that has not been saved yet keeps this card's version.
+  //
+  // The order works the same way: the file's, unless the lines were put in
+  // an order here that has not been saved yet — then that order stands, and
+  // a line added elsewhere joins at the end.
   _adopt(server) {
     const mine = new Map(this._rows.map(r => [r.id, r]));
-    const known = new Set();
-    const out = [];
-    for (const s of server) {
-      known.add(s.id);
-      if (this._gone.has(s.id) || this._goneSending.has(s.id)) continue;
+    const theirs = new Map(server.map(s => [s.id, s]));
+    const pending = r => r._touched || r._sending;
+    const removed = id => this._gone.has(id) || this._goneSending.has(id);
+    const merged = s => {
       const local = mine.get(s.id);
-      if (local && (local._touched || local._sending)) { out.push(local); continue; }
-      out.push(Object.assign(local || { _k: this._nextKey++ }, {
+      if (local && pending(local)) return local;
+      return Object.assign(local || { _k: this._nextKey++ }, {
         id: s.id || this._newId(),
         filament: s.filament || "",
         color_code: this._colour(s.color_code),
@@ -156,12 +167,26 @@ class BambuCostsBacklog extends HTMLElement {
         note: s.note || "",
         _touched: false,
         _sending: false,
-      }));
+      });
+    };
+
+    if (this._orderTouched || this._orderSending) {
+      // A line the file no longer has was removed somewhere else, unless it
+      // was made here and is not saved yet.
+      const out = this._rows.filter(r => theirs.has(r.id) || pending(r))
+        .map(r => (theirs.has(r.id) ? merged(theirs.get(r.id)) : r));
+      for (const s of server) {
+        if (!mine.has(s.id) && !removed(s.id)) out.push(merged(s));
+      }
+      this._rows = out;
+      return;
     }
+
+    const out = server.filter(s => !removed(s.id)).map(merged);
     // A line the file does not have: one made here and not saved yet stays,
     // one that was saved before has been removed somewhere else.
     for (const r of this._rows) {
-      if (!known.has(r.id) && (r._touched || r._sending)) out.push(r);
+      if (!theirs.has(r.id) && pending(r)) out.push(r);
     }
     this._rows = out;
   }
@@ -210,6 +235,9 @@ class BambuCostsBacklog extends HTMLElement {
     const gone = this._gone;
     this._gone = new Set();
     this._goneSending = gone;
+    const order = this._orderTouched;
+    this._orderTouched = false;
+    this._orderSending = order;
     this._saving = true;
     this._status("Saving…");
     try {
@@ -221,11 +249,19 @@ class BambuCostsBacklog extends HTMLElement {
       // Still on screen and still unsaved: the next change sends it again.
       sending.forEach(r => { r._sending = false; r._touched = true; });
       gone.forEach(id => this._gone.add(id));
+      this._orderTouched = this._orderTouched || order;
       this._status("Could not save: " + (err && err.message ? err.message : err), "err");
     } finally {
       this._goneSending = new Set();
+      this._orderSending = false;
       this._saving = false;
     }
+  }
+
+  // The lines were put in another order: it is saved like any other change.
+  _reordered() {
+    this._orderTouched = true;
+    this._changed();
   }
 
   _status(text, kind) {
@@ -247,8 +283,12 @@ class BambuCostsBacklog extends HTMLElement {
     this.innerHTML = `
       <ha-card header="${this._esc(this._cfg.title)}">
         <style>
-          .bbl-wrap { padding: 0 16px 16px; }
+          .bbl-wrap { padding: 0 16px 16px; container-type:inline-size; }
           .bbl-tools { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:6px; }
+          .bbl-tools .modeBtn { background:none; border:1px solid var(--divider-color);
+            border-radius:8px; color:var(--secondary-text-color); font-size:13px; line-height:1;
+            padding:6px 8px; cursor:pointer; }
+          .bbl-tools .modeBtn:hover { border-color:var(--primary-color); color:var(--primary-color); }
           .bbl-tools .tbtn { background:none; border:1px solid var(--divider-color);
             color:var(--primary-text-color); border-radius:8px; padding:6px 10px;
             font-size:12px; cursor:pointer; white-space:nowrap; }
@@ -262,6 +302,33 @@ class BambuCostsBacklog extends HTMLElement {
           .bbl-row { display:flex; gap:8px; align-items:center; padding:7px 0;
             border-top:1px solid var(--divider-color); }
           .bbl-row.zero .bbl-main { opacity:.55; }
+          .bbl-row.dragging { opacity:.55; background:rgba(var(--rgb-primary-color),.12); }
+          .bbl-handle { flex:none; width:24px; display:flex; flex-direction:column;
+            align-items:center; gap:2px; }
+          .bbl-grip { cursor:grab; touch-action:none; user-select:none; font-size:16px;
+            line-height:1; color:var(--secondary-text-color); padding:4px; }
+          .bbl-grip:active { cursor:grabbing; }
+          .bbl-handle button { width:24px; height:22px; padding:0; border-radius:6px;
+            font-size:10px; line-height:1; border:1px solid var(--divider-color);
+            background:none; color:var(--secondary-text-color); cursor:pointer; }
+          .bbl-handle button:hover:not([disabled]) { border-color:var(--primary-color);
+            color:var(--primary-color); }
+          .bbl-handle button[disabled] { opacity:.25; cursor:default; }
+          /* What the library says about the line, and its count, side by side. */
+          .bbl-foot { flex:none; display:flex; align-items:center; gap:8px; }
+          .bbl-meta { display:flex; align-items:center; gap:2px; }
+          /* On a narrow card the product name gets the whole first line: the
+             count moves under it instead of squeezing it. */
+          @container (max-width: 540px) {
+            .bbl-row { display:grid; grid-template-columns:auto auto minmax(0,1fr) auto;
+              grid-template-areas:"h s m d" "h s f f"; column-gap:8px; row-gap:2px; }
+            .bbl-handle { grid-area:h; }
+            .bbl-row input.sw { grid-area:s; }
+            .bbl-main { grid-area:m; }
+            .bbl-row button.del { grid-area:d; }
+            .bbl-foot { grid-area:f; flex-wrap:wrap; row-gap:2px; }
+            .bbl-qty { margin-left:auto; }
+          }
           .bbl-row input.sw { flex:none; width:28px; height:28px; padding:0; border:none;
             background:none; border-radius:6px; cursor:pointer;
             box-shadow:0 0 0 1px var(--divider-color); }
@@ -336,6 +403,7 @@ class BambuCostsBacklog extends HTMLElement {
           <div class="bbl-tools">
             <button class="tbtn add-lib" title="Pick a product and colour the filament table already knows">+ From library</button>
             <button class="tbtn add-new" title="A product the filament table has never seen">+ New type</button>
+            <button class="modeBtn"></button>
             <span class="bbl-sum"></span>
             <span class="bbl-status"></span>
           </div>
@@ -345,25 +413,39 @@ class BambuCostsBacklog extends HTMLElement {
 
     this.querySelector(".add-lib").addEventListener("click", () => this._openPicker());
     this.querySelector(".add-new").addEventListener("click", () => this._addNew());
+    this.querySelector(".modeBtn").addEventListener("click", () => {
+      this._mode = this._mode === "drag" ? "arrows" : "drag";
+      this._paint();
+    });
 
     const list = this.querySelector(".bbl-list");
     list.addEventListener("change", e => this._onChange(e));
     list.addEventListener("click", e => this._onClick(e));
+    list.addEventListener("pointerdown", e => {
+      const grip = e.target.closest(".bbl-grip");
+      if (grip) this._drag(e, grip);
+    });
     // A redraw that was held back while a field had the caret happens once
     // the caret has left the card.
     this.addEventListener("focusout", () => setTimeout(() => {
-      if (this._deferred && !this._editing()) this._paint();
+      if (this._deferred && !this._editing() && !this._dragging) this._paint();
     }, 0));
 
     this._built = true;
     this._paint();
   }
 
-  _rowHtml(r) {
+  _rowHtml(r, i) {
     const any = !r.color_code;
     const open = this._openCount(r);
+    const handle = this._mode === "drag"
+      ? `<span class="bbl-grip" title="Drag to reorder">⠿</span>`
+      : `<button class="up" title="Move up" aria-label="Move up"${i === 0 ? " disabled" : ""}>▲</button>
+         <button class="down" title="Move down" aria-label="Move down"${
+           i === this._rows.length - 1 ? " disabled" : ""}>▼</button>`;
     return `
       <div class="bbl-row${r.quantity ? "" : " zero"}" data-k="${r._k}">
+        <span class="bbl-handle">${handle}</span>
         <input class="sw${any ? " any" : ""}" type="color" data-f="color_code"
                value="${this._esc((r.color_code || "#808080").toLowerCase())}"
                title="${any ? "Any colour. Click to pick one" : "Colour"}">
@@ -375,15 +457,19 @@ class BambuCostsBacklog extends HTMLElement {
                    value="${this._esc(r.color_name)}">
             <input class="cell" type="text" data-f="note" placeholder="Note"
                    value="${this._esc(r.note)}">
+          </div>
+        </div>
+        <div class="bbl-foot">
+          <div class="bbl-meta">
             ${any ? "" : `<button class="bbl-any" title="Let this line stand for any colour of the product">any colour</button>`}
             ${open === null ? "" : `<span class="bbl-open" title="Spools of this type in the filament table that are not disabled">${open} open</span>`}
           </div>
-        </div>
-        <div class="bbl-qty">
-          <button class="minus" title="One fewer" aria-label="One fewer">−</button>
-          <input class="q" type="number" min="0" step="1" data-f="quantity" value="${r.quantity}"
-                 aria-label="Spools in the backlog">
-          <button class="plus" title="One more" aria-label="One more">+</button>
+          <div class="bbl-qty">
+            <button class="minus" title="One fewer" aria-label="One fewer">−</button>
+            <input class="q" type="number" min="0" step="1" data-f="quantity" value="${r.quantity}"
+                   aria-label="Spools in the backlog">
+            <button class="plus" title="One more" aria-label="One more">+</button>
+          </div>
         </div>
         <button class="del" title="Remove this type from the backlog" aria-label="Remove">✕</button>
       </div>`;
@@ -393,8 +479,15 @@ class BambuCostsBacklog extends HTMLElement {
     this._deferred = false;
     const list = this.querySelector(".bbl-list");
     if (!list) return;
+    const modeBtn = this.querySelector(".modeBtn");
+    if (modeBtn) {
+      modeBtn.textContent = this._mode === "drag" ? "⠿" : "↕";
+      modeBtn.title = this._mode === "drag"
+        ? "Drag mode — click for ↑/↓ buttons (better on touch)"
+        : "Button mode — click for drag handles";
+    }
     list.innerHTML = this._rows.length
-      ? this._rows.map(r => this._rowHtml(r)).join("")
+      ? this._rows.map((r, i) => this._rowHtml(r, i)).join("")
       : `<div class="bbl-empty">Nothing in the backlog. Add the spools that are waiting to be opened.</div>`;
     this._summary();
   }
@@ -409,16 +502,16 @@ class BambuCostsBacklog extends HTMLElement {
     if (any) sw.value = "#808080";
     rowEl.classList.toggle("zero", !row.quantity);
 
-    const sub = rowEl.querySelector(".bbl-sub");
-    let anyBtn = sub.querySelector(".bbl-any");
-    let open = sub.querySelector(".bbl-open");
+    const meta = rowEl.querySelector(".bbl-meta");
+    let anyBtn = meta.querySelector(".bbl-any");
+    let open = meta.querySelector(".bbl-open");
     if (any && anyBtn) anyBtn.remove();
     if (!any && !anyBtn) {
       anyBtn = document.createElement("button");
       anyBtn.className = "bbl-any";
       anyBtn.title = "Let this line stand for any colour of the product";
       anyBtn.textContent = "any colour";
-      sub.insertBefore(anyBtn, open);
+      meta.insertBefore(anyBtn, open);
     }
     const count = this._openCount(row);
     if (count === null) {
@@ -428,7 +521,7 @@ class BambuCostsBacklog extends HTMLElement {
         open = document.createElement("span");
         open.className = "bbl-open";
         open.title = "Spools of this type in the filament table that are not disabled";
-        sub.appendChild(open);
+        meta.appendChild(open);
       }
       open.textContent = `${count} open`;
     }
@@ -469,7 +562,9 @@ class BambuCostsBacklog extends HTMLElement {
     const rowEl = btn && btn.closest(".bbl-row");
     const row = rowEl && this._row(rowEl.dataset.k);
     if (!row) return;
-    if (btn.classList.contains("plus") || btn.classList.contains("minus")) {
+    if (btn.classList.contains("up") || btn.classList.contains("down")) {
+      this._move(row, btn.classList.contains("up") ? -1 : 1);
+    } else if (btn.classList.contains("plus") || btn.classList.contains("minus")) {
       row.quantity = Math.max(0, this._count(row.quantity) + (btn.classList.contains("plus") ? 1 : -1));
       rowEl.querySelector("input.q").value = row.quantity;
       rowEl.classList.toggle("zero", !row.quantity);
@@ -487,6 +582,74 @@ class BambuCostsBacklog extends HTMLElement {
       this._paint();
       this._changed();
     }
+  }
+
+  // ── order ────────────────────────────────────────────────────────────────
+  // One step up or down, for the arrow buttons.
+  _move(row, dir) {
+    const i = this._rows.indexOf(row);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= this._rows.length) return;
+    this._rows.splice(i, 1);
+    this._rows.splice(j, 0, row);
+    this._paint();
+    // The same button again, so a line can be walked several steps.
+    const again = this.querySelector(
+      `.bbl-row[data-k="${row._k}"] button.${dir < 0 ? "up" : "down"}`);
+    if (again && !again.disabled) again.focus();
+    this._reordered();
+  }
+
+  // Dragging by the handle: the line follows the pointer between the others,
+  // and the order is read back off the screen when it is let go.
+  _drag(ev, grip) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    ev.preventDefault();
+    const list = this.querySelector(".bbl-list");
+    const moving = grip.closest(".bbl-row");
+    if (!list || !moving) return;
+    this._dragging = true;
+    moving.classList.add("dragging");
+
+    const move = e => {
+      e.preventDefault();
+      const y = e.clientY;
+      const rows = [...list.querySelectorAll(".bbl-row")].filter(r => r !== moving);
+      if (!rows.length) return;
+      const first = rows[0];
+      const last = rows[rows.length - 1];
+      if (y < first.getBoundingClientRect().top) { list.insertBefore(moving, first); return; }
+      if (y > last.getBoundingClientRect().bottom) { list.appendChild(moving); return; }
+      for (const r of rows) {
+        const box = r.getBoundingClientRect();
+        if (y >= box.top && y <= box.bottom) {
+          list.insertBefore(moving, y > (box.top + box.bottom) / 2 ? r.nextSibling : r);
+          break;
+        }
+      }
+    };
+
+    const up = () => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", up);
+      document.removeEventListener("pointercancel", up);
+      moving.classList.remove("dragging");
+      this._dragging = false;
+      const order = [...list.querySelectorAll(".bbl-row")]
+        .map(r => this._row(r.dataset.k)).filter(Boolean);
+      const same = order.length === this._rows.length
+        && order.every((r, i) => this._rows[i] === r);
+      if (!same && order.length === this._rows.length) {
+        this._rows = order;
+        this._reordered();
+      }
+      // A redraw that was held back for the drag.
+      if (this._deferred && !this._editing()) this._paint();
+    };
+
+    document.addEventListener("pointermove", move, { passive: false });
+    document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
   }
 
   _addNew() {

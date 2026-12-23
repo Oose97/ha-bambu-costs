@@ -147,7 +147,8 @@ Go to [Cards](docs/cards.md) for more details.
   lines and costs editable mid-print, measured values read-only, and the edits are
   what the finished job logs. Survives restarts; reset takes it all back.
 - **Filament backlog** — the spools not opened yet, one line per type with a count:
-  picked from the library or typed in, counted with − and +, saved as you go.
+  picked from the library or typed in, counted with − and +, put in your own order,
+  saved as you go.
 - **Cost calculator** — quotes from your real spool prices plus runtime, margin and
   VAT. All five register themselves as Lovelace resources.
 - **Visual editor** — every card is set up from the dashboard's own card editor: entity

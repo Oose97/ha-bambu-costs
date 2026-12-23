@@ -287,6 +287,10 @@ entity: sensor.bambu_costs_current_job
 - **−** and **+** count a line down and up, and the number between them can be typed.
   A line at 0 stays, greyed — "none left" is worth seeing. **✕** removes a line, asking
   first when it still counts something.
+- The lines stand in the order you give them: drag one by its **⠿** handle, or step
+  it with **▲ / ▼** on a touch screen. The button beside *+ New type* switches between
+  the two, as it does in the tags editor, and a new order is saved like any other
+  change.
 - The swatch picks the colour; **any colour** clears it. Such a line stands for every
   colour of its product: the mixed box that is not worth a line each.
 - **N open** beside a line is how many spools of that type the tag library has that
@@ -296,6 +300,8 @@ entity: sensor.bambu_costs_current_job
   spool off a line — and the card follows without disturbing a field being typed in.
 - The toolbar counts spools and types; the same spool count is the state of the
   `filament_backlog` [sensor](entities.md#sensors).
+- On a narrow card — a phone, a one-column section — a line takes two rows, so the
+  product name keeps its width and the count sits under it.
 
 ```yaml
 type: custom:bambu-costs-backlog
