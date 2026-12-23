@@ -216,31 +216,162 @@ actions:
 mode: single
 ```
 
-**Remind to price a newly loaded spool** — a spool the library has never seen is
-announced as an event, and its row starts at price 0:
+**Ask what a new spool cost** — a spool the library has never seen is announced as an
+event, and its row starts at price 0. The notification carries a text field, and the
+answer is stored on the spool:
 
 ```yaml
-alias: "Printer: new spool loaded"
+alias: "Printer: price of a new spool"
+mode: parallel
 triggers:
   - trigger: event
     event_type: bambu_costs_event
     event_data:
       type: new_spool
+      price: 0
 actions:
   - variables:
       spool: "{{ trigger.event.data }}"
-  - action: notify.notify
+      tag: "filament_price_{{ trigger.event.data.serial }}"
+  - action: notify.mobile_app_your_phone
     data:
       title: "New spool in {{ spool.slot }}"
-      message: "{{ spool.filament }} · {{ spool.color_name }} — set its price in the tags card"
-mode: queued
+      message: >-
+        {{ spool.filament }} {{ spool.color_name }}: what did it cost per kg?
+        {%- if spool.last_price > 0 %} The last one was {{ '%.2f' | format(spool.last_price) }}.{% endif %}
+      data:
+        tag: "{{ tag }}"
+        actions:
+          - action: REPLY
+            title: Enter the price
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: REPLY
+          tag: "{{ tag }}"
+    timeout:
+      hours: 12
+    continue_on_timeout: false
+  - action: bambu_costs.set_tag_price
+    data:
+      serial: "{{ spool.serial }}"
+      price: "{{ wait.trigger.event.data.reply_text }}"
+    response_variable: saved
+    continue_on_error: true
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "{{ 'Price saved' if saved is defined and saved.changed > 0 else 'Price not saved' }}"
+      message: >-
+        {% if saved is defined and saved.changed > 0 -%}
+        {{ '%.2f' | format(saved.price) }} per kg for {{ saved.filament }} {{ saved.color_name }}.
+        {%- else -%}
+        {{ wait.trigger.event.data.reply_text }} was not stored: not a price, or the spool has left the library.
+        {%- endif %}
+      data:
+        tag: "{{ tag }}"
 ```
 
-The same event can do better than remind: with the phone app's reply action the
-notification *asks* for the price and stores the answer, takes the spool off the
-[backlog](docs/filament.md#the-backlog-spools-not-opened-yet), and a second event
-offers to disable a spool that ran out mid-print. That automation is ready to paste
-under [Asking on the phone](docs/filament.md#asking-on-the-phone).
+The price is taken the way it is typed — `7.11`, `7,11` and `7,11 €` are the same
+price — and the confirmation says what was understood. The `REPLY` action and the tag
+coming back with the answer are the Android app's; on iOS give the action an id of its
+own with `behavior: textInput`, and wait for that id instead.
+
+**Take a new spool off the backlog** — the same event carries the
+[backlog](docs/filament.md#the-backlog-spools-not-opened-yet) lines the spool could
+have come from, best first:
+
+```yaml
+alias: "Printer: new spool off the backlog"
+mode: parallel
+triggers:
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: new_spool
+conditions:
+  - "{{ trigger.event.data.backlog | count > 0 }}"
+actions:
+  - variables:
+      spool: "{{ trigger.event.data }}"
+      line: "{{ trigger.event.data.backlog[0] }}"
+      take: "BACKLOG_TAKE_{{ trigger.event.data.serial }}"
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "New spool in {{ spool.slot }}"
+      message: >-
+        {{ spool.filament }} {{ spool.color_name }} loaded. The backlog has {{ line.quantity }} ×
+        {{ line.filament }} {{ line.color_name }}{{ '' if line.exact else ', which may be it' }}.
+        Take one off?
+      data:
+        tag: "{{ take }}"
+        actions:
+          - action: "{{ take }}"
+            title: Take one off
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ take }}"
+    timeout:
+      hours: 12
+    continue_on_timeout: false
+  - action: bambu_costs.adjust_backlog
+    data:
+      id: "{{ line.id }}"
+```
+
+Only the best candidate is offered. `exact` tells a line that is certainly this spool's
+from a [guess](docs/filament.md#matching-a-loaded-spool-to-its-line), which is all a
+third-party spool with a cloned tag can get.
+
+**Offer to disable a spool that ran out** — announced when the tray a print is feeding
+from goes empty, minutes before the printer itself says so. `known` and `disabled` in
+the trigger keep it to spools there is something to disable:
+
+```yaml
+alias: "Printer: spool ran out"
+mode: parallel
+triggers:
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: spool_ran_out
+      known: true
+      disabled: false
+actions:
+  - variables:
+      spool: "{{ trigger.event.data }}"
+      left: "{{ trigger.event.data.backlog | sum(attribute='quantity') }}"
+      disable: "SPOOL_DISABLE_{{ trigger.event.data.serial }}"
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "Spool ran out in {{ spool.slot }}"
+      message: >-
+        {{ spool.filament }} {{ spool.color_name }} ran out while printing {{ spool.job }}.
+        {%- if left > 0 %} {{ left }} more in the backlog.{% endif %}
+      data:
+        tag: "{{ disable }}"
+        actions:
+          - action: "{{ disable }}"
+            title: Disable it
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ disable }}"
+    timeout:
+      hours: 12
+    continue_on_timeout: false
+  - action: bambu_costs.set_tag_disabled
+    data:
+      serial: "{{ spool.serial }}"
+```
+
+In all three, change `notify.mobile_app_your_phone` to your own phone's action. Each
+waits up to twelve hours for its answer; a restart of Home Assistant in between ends
+the wait, and the question is then one for the cards. What the events carry, field by
+field, is under [Events](docs/filament.md#events-a-new-spool-a-spool-that-ran-out).
 
 Other worthwhile triggers: `numeric_state` on the **cost rate** or **last idle cost**
 (the printer left running expensively), a threshold on a `utility_meter` fed by the

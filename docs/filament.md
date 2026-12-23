@@ -361,109 +361,26 @@ The tray a print was feeding from went empty.
 
 ### Asking on the phone
 
-One automation covers the three questions worth asking: what a new spool cost, whether
-it came out of the backlog, and whether a spool that ran out should be disabled. It is
-written for the Android Companion app, where an action named `REPLY` opens a text field
-and the event that comes back carries the notification's `tag` — which is how the
-answer finds its spool. Change `notify.mobile_app_your_phone` to your own.
+Three automations cover the questions worth asking: what a new spool cost, whether it
+came out of the backlog, and whether a spool that ran out should be disabled. They are
+ready to paste in the README, under [Automations](../README.md#automations). What makes
+them work:
 
-```yaml
-alias: "Printer: filament questions"
-mode: parallel
-triggers:
-  - trigger: event
-    event_type: bambu_costs_event
-    event_data:
-      type: new_spool
-    id: new_spool
-  - trigger: event
-    event_type: bambu_costs_event
-    event_data:
-      type: spool_ran_out
-    id: ran_out
-  - trigger: event
-    event_type: mobile_app_notification_action
-    id: answer
-variables:
-  spool: "{{ trigger.event.data }}"
-  answer: "{{ trigger.event.data.action | default('') if trigger.id == 'answer' else '' }}"
-  tag: "{{ trigger.event.data.tag | default('') if trigger.id == 'answer' else '' }}"
-actions:
-  - choose:
-      # A new spool: what did it cost, and did it come out of the backlog?
-      - conditions: "{{ trigger.id == 'new_spool' }}"
-        sequence:
-          - if: "{{ spool.price == 0 }}"
-            then:
-              - action: notify.mobile_app_your_phone
-                data:
-                  title: "New spool in {{ spool.slot }}"
-                  message: >-
-                    {{ spool.filament }} {{ spool.color_name }}: what did it cost per kg?
-                    {% if spool.last_price > 0 %}The last one was {{ spool.last_price }}.{% endif %}
-                  data:
-                    tag: "filament_price::{{ spool.serial }}"
-                    actions:
-                      - action: REPLY
-                        title: Enter the price
-          - if: "{{ spool.backlog | count > 0 }}"
-            then:
-              - action: notify.mobile_app_your_phone
-                data:
-                  title: Out of the backlog?
-                  message: >-
-                    {{ spool.backlog[0].quantity }} × {{ spool.backlog[0].filament }}
-                    {{ spool.backlog[0].color_name }} waiting. Take one off?
-                  data:
-                    tag: "backlog_take::{{ spool.serial }}"
-                    actions:
-                      - action: "BACKLOG_TAKE::{{ spool.backlog[0].id }}"
-                        title: Take one off
-      # A spool ran out: offer to disable it, if there is one to disable.
-      - conditions: "{{ trigger.id == 'ran_out' and spool.known and not spool.disabled }}"
-        sequence:
-          - action: notify.mobile_app_your_phone
-            data:
-              title: "Spool ran out in {{ spool.slot }}"
-              message: "{{ spool.filament }} {{ spool.color_name }}, printing {{ spool.job }}."
-              data:
-                tag: "spool_ran_out::{{ spool.serial }}"
-                actions:
-                  - action: "SPOOL_DISABLE::{{ spool.serial }}"
-                    title: Disable it
-      # The answers. Every notification button in the house arrives here, so
-      # each is checked for being one of ours before anything is done.
-      - conditions: "{{ answer == 'REPLY' and (tag | string).startswith('filament_price::') }}"
-        sequence:
-          - action: bambu_costs.set_tag_price
-            data:
-              serial: "{{ tag.split('::')[1] }}"
-              price: "{{ trigger.event.data.reply_text }}"
-      - conditions: "{{ (answer | string).startswith('BACKLOG_TAKE::') }}"
-        sequence:
-          - action: bambu_costs.adjust_backlog
-            data:
-              id: "{{ answer.split('::')[1] }}"
-      - conditions: "{{ (answer | string).startswith('SPOOL_DISABLE::') }}"
-        sequence:
-          - action: bambu_costs.set_tag_disabled
-            data:
-              serial: "{{ answer.split('::')[1] }}"
-```
-
-The price is taken the way it is typed: `7.11`, `7,11` and `7,11 €` are the same
-price. A reply that is not a price is refused by the service — the automation's trace
-shows it — and the spool keeps its 0. Only the first backlog candidate is offered
-here; the event carries up to three, and `exact` says whether one is a certainty or a
-guess. With more than one printer set up, the three services need the `entry_id` the
-event carries as well: put it in the tag and the button ids beside the serial.
-
-To have the phone confirm what was stored, give the calls a `response_variable`: each
-of the three services answers with the names of what it changed, and `set_tag_price`
-with the price as it understood it. The refusal of an unreadable price is an ordinary
-service error rather than a malformed call, so `continue_on_error: true` gets the
-automation past it — the answer is then simply missing, which is the cue for a "could
-not read that" instead.
+- **The answer finds its spool.** Each automation sends its question and then waits for
+  the answer in the same run, so the spool is still at hand when the answer comes. A
+  button gets an id with the spool's serial in it; a typed reply cannot have an id of its
+  own on Android, where the action must be called `REPLY`, so there the notification's
+  `tag` — which comes back with the answer — tells one question from another.
+- **A price is taken the way it is typed.** `7.11`, `7,11` and `7,11 €` are the same
+  price to `set_tag_price`. A reply that is not a price is refused with an ordinary
+  service error rather than as a malformed call, so `continue_on_error: true` gets the
+  automation past it.
+- **The services say what they did.** Called with a `response_variable`,
+  `set_tag_price` answers with the price as it understood it, and all three with the
+  names of what they changed. After a refusal the answer is simply missing, which is the
+  cue for a "could not read that" instead of a confirmation.
+- **Several printers.** With more than one entry set up, pass the `entry_id` the event
+  carries on to the service.
 
 ## Surviving a restart mid-print
 
