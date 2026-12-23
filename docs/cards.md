@@ -274,6 +274,8 @@ entity: sensor.bambu_costs_current_job
 
 `custom:bambu-costs-backlog` — the spools bought and not opened yet, counted per type.
 
+![The filament backlog: one line per product and colour, with how many spools of it the library has open and how many are waiting](images/filament_backlog_card.jpg)
+
 - One line per **type**: a product and a colour with a count. No price — the same
   filament is bought at different times for different money, so the price is asked for
   when a spool is loaded ([how](filament.md#asking-on-the-phone)).
@@ -281,6 +283,9 @@ entity: sensor.bambu_costs_current_job
   filter, how many spools of each are open and how many the backlog already holds.
   Picking one adds a line — or one more to the line that is already there — and the
   list stays open for the next pick.
+
+  ![The library picker: every product and colour the tag library knows, the spools open and the count already in the backlog](images/filament_backlog_add_from_library.jpg)
+
 - **+ New type** adds an empty line for a filament the library has never seen. Name it
   the way the spool's tag will and a loaded spool
   [finds its line](filament.md#matching-a-loaded-spool-to-its-line).
