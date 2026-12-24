@@ -28,9 +28,9 @@ slots are free-form, so any AMS layout — or none — works.
 - **Spools scan themselves in**: loading an unknown tag appends a library row, named
   from Bambu's colour palette, ready for you to price.
 - **A backlog for the shelf**: the spools bought and not opened yet, counted per type.
-  A new spool and a spool that runs out mid-print are announced as events, so a
-  notification can ask what the spool cost, take it off the backlog, or offer to
-  disable the empty one ([details](docs/filament.md#the-backlog-spools-not-opened-yet)).
+  A new spool, a spool that runs out mid-print and a disabled spool loaded again are
+  announced as events, so a notification can ask what the spool cost, take it off the
+  backlog, offer to disable the empty one, or bring a reused tag back at a new price ([details](docs/filament.md#the-backlog-spools-not-opened-yet)).
 - **Five cards** — tag library editor, print history, a live *Printing now* view whose
   edits become the logged row, the filament backlog, and a quote calculator —
   registered automatically, no resource wrangling.
@@ -89,8 +89,8 @@ Go to [Entities & services](docs/entities.md) for more details.
   with explicit figures, write the tag library, set a tag's price, disable a spool,
   count the backlog up and down, sync slot prices, and import legacy CSVs.
   **No automations required** — finished jobs log themselves.
-- One event, `bambu_costs_event`, for a spool loaded for the first time and for a spool
-  that ran out mid-print.
+- One event, `bambu_costs_event`, for a spool loaded for the first time, a spool that
+  ran out mid-print, and a disabled spool loaded again.
 
 ### Electricity costing
 
@@ -369,7 +369,66 @@ actions:
       serial: "{{ spool.serial }}"
 ```
 
-In all three, change `notify.mobile_app_your_phone` to your own phone's action. Each
+**Enable a disabled spool that is loaded again** — a third-party spool often takes over
+the tag of the one before it, which the library disabled when that one ran out. The
+notification offers the spool back as it is, or at the price typed in:
+
+```yaml
+alias: "Printer: disabled spool loaded again"
+mode: parallel
+triggers:
+  - trigger: event
+    event_type: bambu_costs_event
+    event_data:
+      type: disabled_spool_loaded
+actions:
+  - variables:
+      spool: "{{ trigger.event.data }}"
+      enable: "SPOOL_ENABLE_{{ trigger.event.data.serial }}"
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "Disabled spool in {{ spool.slot }}"
+      message: >-
+        {{ spool.filament }} {{ spool.color_name }} is disabled in the library. Enable it at
+        {{ '%.2f' | format(spool.price) }} per kg, or reply with what this one cost.
+      data:
+        tag: "{{ enable }}"
+        actions:
+          - action: "{{ enable }}"
+            title: Enable as it is
+          - action: REPLY
+            title: New price
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ enable }}"
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: REPLY
+          tag: "{{ enable }}"
+    timeout:
+      hours: 12
+    continue_on_timeout: false
+  - if:
+      - "{{ wait.trigger.event.data.action == 'REPLY' }}"
+    then:
+      - action: bambu_costs.set_tag_price
+        data:
+          serial: "{{ spool.serial }}"
+          price: "{{ wait.trigger.event.data.reply_text }}"
+  - action: bambu_costs.set_tag_disabled
+    data:
+      serial: "{{ spool.serial }}"
+      disabled: false
+```
+
+A reply that is not a price stops the run at `set_tag_price`, so the spool stays
+disabled rather than coming back at the old price. Until it is answered, the old price
+goes on pricing the slot: a disabled spool is still a priced one.
+
+In all four, change `notify.mobile_app_your_phone` to your own phone's action. Each
 waits up to twelve hours for its answer; a restart of Home Assistant in between ends
 the wait, and the question is then one for the cards. What the events carry, field by
 field, is under [Events](docs/filament.md#events-a-new-spool-a-spool-that-ran-out).

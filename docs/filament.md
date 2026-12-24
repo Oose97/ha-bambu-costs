@@ -327,7 +327,7 @@ being empty. Each spool is announced once, however its tray flickers on the way 
 
 ## Events: a new spool, a spool that ran out
 
-Both arrive as one event, `bambu_costs_event`, told apart by its `type` — the shape the
+All arrive as one event, `bambu_costs_event`, told apart by its `type` — the shape the
 printer integration's own event has, so an automation reads the two the same way.
 
 ### `new_spool`
@@ -359,12 +359,33 @@ The tray a print was feeding from went empty.
 | `job` | The job that was printing. |
 | `backlog` | The exact [backlog lines](#matching-a-loaded-spool-to-its-line) of the same type: more of it waiting on the shelf. |
 
+### `disabled_spool_loaded`
+
+A tag the library has disabled was loaded again. A third-party spool is often given
+the tag of the one before it: the library retired that tag with the old spool, so its
+turning up in a tray usually means a new spool wearing it — to be enabled again, and
+perhaps bought at another price. Loading a disabled spool changes nothing by itself:
+its old price goes on pricing the slot until someone says otherwise.
+
+Announced only for a tag that appeared in a tray Home Assistant had sight of. A printer
+switched on, or reconnecting, reports every tray afresh, and a disabled spool that was
+in its slot all along was not loaded just then. A pair counts as disabled only when
+both of its sides are.
+
+| Field | What it holds |
+| --- | --- |
+| `entry_id`, `slot`, `serial` | As above. |
+| `filament`, `color_name`, `color_code`, `material` | The spool as the library row has it — the name the old spool was given, not what the tag reports. |
+| `price` | The price per kg the library still has for the tag: the old spool's. |
+| `backlog` | The [backlog lines](#matching-a-loaded-spool-to-its-line) the spool could have come from, as for a new spool: a new spool under an old tag came off the shelf like any other. |
+
 ### Asking on the phone
 
-Three automations cover the questions worth asking: what a new spool cost, whether it
-came out of the backlog, and whether a spool that ran out should be disabled. They are
-ready to paste in the README, under [Automations](../README.md#automations). What makes
-them work:
+Four automations cover the questions worth asking: what a new spool cost, whether it
+came out of the backlog, whether a spool that ran out should be disabled, and whether a
+disabled spool that is loaded again should be enabled — as it is, or at a new price.
+They are ready to paste in the README, under [Automations](../README.md#automations).
+What makes them work:
 
 - **The answer finds its spool.** Each automation sends its question and then waits for
   the answer in the same run, so the spool is still at hand when the answer comes. A

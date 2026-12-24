@@ -50,6 +50,7 @@ from .const import (
     DEFAULT_ELECTRICITY_PRICE,
     DEFAULT_FILAMENT_PRICE,
     EMPTY_TAG_UIDS,
+    EVENT_DISABLED_SPOOL_LOADED,
     EVENT_NEW_SPOOL,
     EVENT_SPOOL_RAN_OUT,
     EXTERNAL_TOLERANCE_G,
@@ -639,6 +640,49 @@ class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any
                 for line in self.backlog_for(filament, colour, old_attrs.get("type") or "")
                 if line["exact"]
             ],
+        }
+
+    def disabled_spool_loaded(self, slot: SlotDef, serial: str) -> dict[str, Any] | None:
+        """What to announce when a tag the library has disabled is loaded.
+
+        A third-party spool is often given the tag of the one before it. The
+        library retired that tag with the old spool, so its turning up in a
+        tray usually means a new spool wearing it — to be enabled again, and
+        perhaps bought at another price, which nothing can know but the
+        person holding it.
+
+        None unless the library knows the tag and has the whole spool
+        disabled: a pair with one side still enabled is in use.
+        """
+        wanted = str(serial or "").strip().lower()
+        if not wanted:
+            return None
+        rows = [
+            tag
+            for tag in (self.data or {}).get("tags", [])
+            if wanted
+            in (
+                str(tag.get("serial") or "").strip().lower(),
+                str(tag.get("serial_2") or "").strip().lower(),
+            )
+        ]
+        if not rows or not all(tag.get("disabled") for tag in rows):
+            return None
+        row = rows[0]
+        material = self.tray_info(slot).get("material") or ""
+        return {
+            "type": EVENT_DISABLED_SPOOL_LOADED,
+            "entry_id": self.entry.entry_id,
+            "slot": slot.label,
+            "serial": serial,
+            "filament": row.get("filament") or "",
+            "color_name": row.get("color_name") or "",
+            "color_code": row.get("color_code") or "",
+            "material": material,
+            # What the library still has for the tag: the old spool's price.
+            "price": as_float(row.get("cost_per_kg")),
+            # A new spool under an old tag came from the shelf like any other.
+            "backlog": self.backlog_for(row.get("filament"), row.get("color_code"), material),
         }
 
     def library_types(self) -> list[dict[str, Any]]:

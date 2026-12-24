@@ -1446,3 +1446,31 @@ def test_backlog_changes_go_through_the_store():
         ("adjust", "gone", -1),
         ("disable", "AAA", True), "refresh",
     ]
+
+
+def test_a_retired_spool_loaded_again_is_worth_a_word():
+    c, slot = _stocked()
+    c.tray_info = lambda s: {"material": "PETG"}
+    said = c.disabled_spool_loaded(slot, "old1")
+    assert (said["type"], said["slot"], said["serial"]) == ("disabled_spool_loaded", "HT A", "old1")
+    assert (said["filament"], said["color_name"], said["color_code"], said["material"]) == \
+        ("Bambu PETG Matte", "White (30106)", "#FFFFFF", "PETG")
+    assert said["price"] == 6.69, "what the library still has: the old spool's price"
+    assert [(b["id"], b["exact"]) for b in said["backlog"]] == [("white", True)], \
+        "a new spool under an old tag came off the shelf like any other"
+
+    # A spool in use is loaded without a word, and so is one the library never saw.
+    assert c.disabled_spool_loaded(slot, "BLK1") is None
+    assert c.disabled_spool_loaded(slot, "NOPE") is None
+    assert c.disabled_spool_loaded(slot, "") is None
+
+
+def test_a_pair_is_retired_only_when_both_sides_are():
+    c, slot = _stocked()
+    c.tray_info = lambda s: {}
+    assert c.disabled_spool_loaded(slot, "AAA2") is None
+    c.data["tags"][0]["disabled"] = True
+    assert c.disabled_spool_loaded(slot, "AAA2") is None, "one side still enabled: in use"
+    c.data["tags"][1]["disabled"] = True
+    said = c.disabled_spool_loaded(slot, "AAA2")
+    assert said and said["price"] == 7.11 and said["material"] == ""

@@ -134,6 +134,7 @@ One event, `bambu_costs_event`, told apart by its `type`:
 | `type` | Fired when |
 | --- | --- |
 | `new_spool` | A tag the library had never seen was loaded. Carries the spool, its price (0 until one is set), the last price paid for the same filament, and the backlog lines it could have come from. |
+| `disabled_spool_loaded` | A tag the library has disabled was loaded again, usually a new third-party spool wearing an old tag. Carries the spool as the library has it, its old price, and the backlog lines it could have come from. |
 | `spool_ran_out` | The tray a print was feeding from went empty. Carries the spool as it was just before, and whether the library has it and has it enabled. |
 
 The fields, and an automation that turns the two into questions on the phone, are in

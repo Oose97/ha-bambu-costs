@@ -15,9 +15,10 @@ from custom_components.bambu_costs.coordinator import SlotDef
 class _Coordinator:
     """Answers the watcher with canned results, so only the wiring is under test."""
 
-    def __init__(self, added=None, learned=None, ran_out=None):
+    def __init__(self, added=None, learned=None, ran_out=None, again=None):
         self.slots = [SlotDef("AMS 1 Tray 1", "A1", "sensor.tray")]
         self._added, self._learned, self._ran_out = added, learned, ran_out
+        self._again = again
 
     def sync_slot_prices(self):
         return {}
@@ -33,6 +34,9 @@ class _Coordinator:
 
     async def async_apply_load_remaining(self, slot):
         return None
+
+    def disabled_spool_loaded(self, slot, serial):
+        return self._again
 
     def new_spool(self, slot, serial, scanned):
         return {"type": "new_spool", "slot": slot.label, "serial": serial}
@@ -107,7 +111,7 @@ def test_a_run_out_is_announced_though_the_tray_has_no_tag_left(monkeypatch):
 
 
 def test_a_tray_that_flickers_says_it_ran_out_once(monkeypatch):
-    from custom_components.bambu_costs.const import RUNOUT_REPEAT_S
+    from custom_components.bambu_costs.const import ANNOUNCE_REPEAT_S
 
     clock = [5000.0]
     monkeypatch.setattr(integration, "monotonic", lambda: clock[0])
@@ -127,7 +131,7 @@ def test_a_tray_that_flickers_says_it_ran_out_once(monkeypatch):
 
     # And the first one again, once it has had time to be reloaded and used.
     coordinator._ran_out = dict(coordinator._ran_out, serial="old1")
-    clock[0] += RUNOUT_REPEAT_S
+    clock[0] += ANNOUNCE_REPEAT_S
     change(_tray("OLD1", active=True), _tray("", empty=True))
     assert len(events) == 3
 
@@ -255,3 +259,67 @@ def test_taking_a_spool_off_the_backlog_says_what_is_left():
     # A line deleted since the question was asked is said, not swallowed.
     with pytest.raises(ServiceValidationError):
         services["adjust_backlog"]({"id": "gone"})
+
+
+# ── a disabled spool loaded again ────────────────────────────────────────────
+_AGAIN = {"type": "disabled_spool_loaded", "slot": "A1", "serial": "OLD1",
+          "filament": "Other PETG Basic", "color_name": "Red", "price": 12.0}
+
+
+def _offline():
+    return SimpleNamespace(state="unavailable", attributes={})
+
+
+def test_a_disabled_spool_loaded_again_is_announced(monkeypatch):
+    change, events = _watch(monkeypatch, _Coordinator(added=None, again=dict(_AGAIN)))
+    change(_tray(), _tray("OLD1"))
+    assert events == [(EVENT, _AGAIN)]
+
+
+def test_a_spool_in_use_is_loaded_without_a_word(monkeypatch):
+    change, events = _watch(monkeypatch, _Coordinator(added=None, again=None))
+    change(_tray(), _tray("OLD1"))
+    assert events == []
+
+
+def test_a_printer_coming_back_did_not_load_anything(monkeypatch):
+    # Switched on, or reconnecting, a printer reports every tray afresh. The
+    # disabled spool was in its slot all along: nobody loaded it just now.
+    change, events = _watch(monkeypatch, _Coordinator(added=None, again=dict(_AGAIN)))
+    change(_offline(), _tray("OLD1"))
+    change(None, _tray("OLD1"))
+    assert events == []
+
+
+def test_a_disabled_spool_is_announced_once_while_its_tray_settles(monkeypatch):
+    from custom_components.bambu_costs.const import ANNOUNCE_REPEAT_S
+
+    clock = [9000.0]
+    monkeypatch.setattr(integration, "monotonic", lambda: clock[0])
+    change, events = _watch(monkeypatch, _Coordinator(added=None, again=dict(_AGAIN)))
+    for _ in range(3):
+        change(_tray(), _tray("OLD1"))       # read, lost, read again
+        clock[0] += 15
+    assert len(events) == 1
+    clock[0] += ANNOUNCE_REPEAT_S
+    change(_tray(), _tray("OLD1"))
+    assert len(events) == 2, "loaded again later, it is asked about again"
+
+
+def test_running_out_and_being_loaded_are_separate_news(monkeypatch):
+    # The same spool can run out and, as a retired tag, be loaded again within
+    # minutes: one does not silence the other.
+    ran_out = {"type": "spool_ran_out", "slot": "A1", "serial": "OLD1",
+               "filament": "Other PETG Basic", "color_name": "Red"}
+    coordinator = _Coordinator(added=None, again=dict(_AGAIN), ran_out=ran_out)
+    change, events = _watch(monkeypatch, coordinator)
+    change(_tray("OLD1", active=True), _tray("", empty=True))
+    coordinator._ran_out = None
+    change(_tray("", empty=True), _tray("OLD1"))
+    assert [data["type"] for _name, data in events] == ["spool_ran_out", "disabled_spool_loaded"]
+
+
+def test_a_new_spool_is_not_a_disabled_one(monkeypatch):
+    change, events = _watch(monkeypatch, _Coordinator(added=dict(_ROW), again=dict(_AGAIN)))
+    change(_tray(), _tray("NEW1"))
+    assert [data["type"] for _name, data in events] == ["new_spool"]

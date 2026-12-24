@@ -28,6 +28,7 @@ from .cards import async_register as async_register_cards
 from .cards import async_unregister as async_unregister_cards
 
 from .const import (
+    ANNOUNCE_REPEAT_S,
     ATTR_DELTA,
     ATTR_DISABLED,
     ATTR_ENTRY_ID,
@@ -50,7 +51,6 @@ from .const import (
     FINISHED_STATES,
     RESUME_STATES,
     RUNNING_STATES,
-    RUNOUT_REPEAT_S,
     SERVICE_ADD_JOB,
     SERVICE_ADJUST_BACKLOG,
     SERVICE_CAPTURE_COVER,
@@ -594,8 +594,16 @@ def _async_track_trays(
     if not by_entity:
         return
 
-    # When each spool was last announced as run out.
-    ran_out_at: dict[str, float] = {}
+    # When each piece of news about each spool was last said.
+    said_at: dict[tuple[str, str], float] = {}
+
+    def _worth_saying(kind: str, serial: str) -> bool:
+        """Once per spool and kind of news, however its tray flickers."""
+        key = (kind, serial.lower())
+        if monotonic() - said_at.get(key, float("-inf")) < ANNOUNCE_REPEAT_S:
+            return False
+        said_at[key] = monotonic()
+        return True
 
     @callback
     def _tray_changed(event: Event[EventStateChangedData]) -> None:
@@ -619,9 +627,7 @@ def _async_track_trays(
             ran_out = coordinator.spool_ran_out(emptied, old_state, new_state)
             # Said once: a tray that flickers between loaded and empty on its
             # way there would otherwise ask the same question again.
-            spool = ran_out["serial"].lower() if ran_out else ""
-            if ran_out and monotonic() - ran_out_at.get(spool, float("-inf")) >= RUNOUT_REPEAT_S:
-                ran_out_at[spool] = monotonic()
+            if ran_out and _worth_saying(ran_out["type"], ran_out["serial"]):
                 _LOGGER.info(
                     "The spool in %s ran out mid-print: %s %s (%s)",
                     ran_out["slot"],
@@ -670,6 +676,14 @@ def _async_track_trays(
             entry.async_create_task(hass, _late())
             return
 
+        # Whether the tag appeared in a tray that Home Assistant had sight of.
+        # A printer switched on, or reconnecting, reports every tray afresh:
+        # those tags were there all along, and nothing was loaded.
+        loaded_now = (
+            old_state is not None
+            and str(old_state.state or "").strip().lower() not in DISCONNECTED_STATES
+        )
+
         async def _add() -> None:
             added = await coordinator.async_add_scanned_tag(slot)
             if added and not added.get("claimed"):
@@ -710,6 +724,19 @@ def _async_track_trays(
             # Said last, so whoever listens finds the library settled.
             if added and "paired_with" not in (learned or {}):
                 hass.bus.async_fire(EVENT, coordinator.new_spool(slot, serial, added))
+            elif added is None and loaded_now:
+                # A tag the library knows. Worth a word only when it had been
+                # retired: a spool is being loaded under a disabled tag.
+                again = coordinator.disabled_spool_loaded(slot, serial)
+                if again and _worth_saying(again["type"], serial):
+                    _LOGGER.info(
+                        "A disabled spool was loaded in %s: %s %s (%s)",
+                        slot.label,
+                        again["filament"],
+                        again["color_name"],
+                        serial,
+                    )
+                    hass.bus.async_fire(EVENT, again)
 
         entry.async_create_task(hass, _add())
 

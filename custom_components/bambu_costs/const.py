@@ -135,14 +135,18 @@ EVENT: Final = "bambu_costs_event"
 EVENT_NEW_SPOOL: Final = "new_spool"
 # The slot a print was feeding from went empty.
 EVENT_SPOOL_RAN_OUT: Final = "spool_ran_out"
+# A tag the library has disabled was loaded again. A third-party spool is
+# often given the tag of the one before it, so this usually means a new
+# spool wearing an old tag — and possibly bought at another price.
+EVENT_DISABLED_SPOOL_LOADED: Final = "disabled_spool_loaded"
 
 # A tray that goes empty mid-print ran out if it was the one feeding, or if
 # the AMS had it this close to empty (percent) just before. Either is
 # enough: a spool lifted out of an idle slot during a print is neither.
 RUNOUT_REMAIN_PCT: Final = 5.0
-# A spool is announced as run out once, however the tray flickers between
-# loaded and empty on its way there: not again within this many seconds.
-RUNOUT_REPEAT_S: Final = 600
+# A tray flickers between loaded and empty on its way to either, so the same
+# news about the same spool is said once: not again within this many seconds.
+ANNOUNCE_REPEAT_S: Final = 600
 
 # Print-status values treated as "a job just started". Slot prices are synced
 # from the tag library on the transition into one of these.
