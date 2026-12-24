@@ -24,6 +24,8 @@ JOBS_FILE: Final = "jobs.csv"
 # The current print's edits from the Printing-now card, applied when the job
 # is logged. A file rather than memory so a restart mid-print keeps them.
 OVERLAY_FILE: Final = "current_job.json"
+# Spools bought and not opened yet, counted per type.
+BACKLOG_FILE: Final = "backlog.csv"
 COVERS_DIR: Final = "covers"
 
 # ── config keys ──────────────────────────────────────────────────────────────
@@ -120,6 +122,31 @@ SERVICE_UPDATE_CURRENT_JOB: Final = "update_current_job"
 SERVICE_REFRESH: Final = "refresh"
 SERVICE_IMPORT_LEGACY: Final = "import_legacy"
 SERVICE_SYNC_SLOT_PRICES: Final = "sync_slot_prices"
+SERVICE_SET_TAG_DISABLED: Final = "set_tag_disabled"
+SERVICE_WRITE_BACKLOG: Final = "write_backlog"
+SERVICE_ADJUST_BACKLOG: Final = "adjust_backlog"
+
+# ── events ───────────────────────────────────────────────────────────────────
+# One bus event, told apart by its ``type`` — the shape the printer
+# integration's own event has, so an automation reads both the same way.
+EVENT: Final = "bambu_costs_event"
+# A tag the library had never seen was loaded, and it is not the second
+# side of a spool it already knows.
+EVENT_NEW_SPOOL: Final = "new_spool"
+# The slot a print was feeding from went empty.
+EVENT_SPOOL_RAN_OUT: Final = "spool_ran_out"
+# A tag the library has disabled was loaded again. A third-party spool is
+# often given the tag of the one before it, so this usually means a new
+# spool wearing an old tag — and possibly bought at another price.
+EVENT_DISABLED_SPOOL_LOADED: Final = "disabled_spool_loaded"
+
+# A tray that goes empty mid-print ran out if it was the one feeding, or if
+# the AMS had it this close to empty (percent) just before. Either is
+# enough: a spool lifted out of an idle slot during a print is neither.
+RUNOUT_REMAIN_PCT: Final = 5.0
+# A tray flickers between loaded and empty on its way to either, so the same
+# news about the same spool is said once: not again within this many seconds.
+ANNOUNCE_REPEAT_S: Final = 600
 
 # Print-status values treated as "a job just started". Slot prices are synced
 # from the tag library on the transition into one of these.
@@ -175,6 +202,9 @@ ATTR_ROWS: Final = "rows"
 ATTR_SERIAL: Final = "serial"
 ATTR_PRICE: Final = "price"
 ATTR_HOLDER: Final = "holder"
+ATTR_DISABLED: Final = "disabled"
+ATTR_ID: Final = "id"
+ATTR_DELTA: Final = "delta"
 
 # ── number entities that always exist (per-slot prices are added on top) ──────
 # key, translation/name, unit, min, max, step, default

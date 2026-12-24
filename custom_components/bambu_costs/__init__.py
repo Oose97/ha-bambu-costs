@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from time import monotonic
 from typing import Any
 
 import voluptuous as vol
@@ -26,7 +28,11 @@ from .cards import async_register as async_register_cards
 from .cards import async_unregister as async_unregister_cards
 
 from .const import (
+    ANNOUNCE_REPEAT_S,
+    ATTR_DELTA,
+    ATTR_DISABLED,
     ATTR_ENTRY_ID,
+    ATTR_ID,
     ATTR_PRICE,
     ATTR_ROWS,
     ATTR_HOLDER,
@@ -40,20 +46,24 @@ from .const import (
     DISCONNECTED_STATES,
     DOMAIN,
     EMPTY_TAG_UIDS,
+    EVENT,
     PLATFORMS,
     FINISHED_STATES,
     RESUME_STATES,
     RUNNING_STATES,
     SERVICE_ADD_JOB,
+    SERVICE_ADJUST_BACKLOG,
     SERVICE_CAPTURE_COVER,
     SERVICE_DRAFT_JOB,
     SERVICE_IMPORT_LEGACY,
     SERVICE_LOG_JOB,
     SERVICE_REFRESH,
     SERVICE_SET_EXTERNAL_SPOOL,
+    SERVICE_SET_TAG_DISABLED,
     SERVICE_SET_TAG_PRICE,
     SERVICE_SYNC_SLOT_PRICES,
     SERVICE_UPDATE_CURRENT_JOB,
+    SERVICE_WRITE_BACKLOG,
     SERVICE_WRITE_JOBS,
     SERVICE_WRITE_TAGS,
     URL_COVERS,
@@ -219,11 +229,80 @@ _UPDATE_CURRENT_JOB_SCHEMA = vol.Schema(
     }
 )
 
+_TYPED_PRICE = re.compile(r"[^\d\s.,+-]{0,3}\s*(\d+(?:[.,]\d+)?)\s*[^\d\s.,+-]{0,8}")
+
+
+def _price(value: Any) -> float:
+    """A price as a person types it.
+
+    A price can arrive straight from a notification reply, so a decimal
+    comma is as good as a point and a currency sign or code before or
+    after the figure is let through: "7.11", "7,11" and "7,11 €" are the
+    same price. Anything else is refused rather than guessed at, with a
+    ValueError.
+    """
+    if isinstance(value, bool):
+        raise ValueError("not a price")
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        match = _TYPED_PRICE.fullmatch(str(value).strip())
+        if not match:
+            raise ValueError(f"not a price: {value!r}")
+        number = float(match.group(1).replace(",", "."))
+    if not 0 <= number < 1_000_000:
+        raise ValueError(f"not a price: {value!r}")
+    return number
+
+
 _SET_PRICE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTRY_ID): cv.string,
         vol.Required(ATTR_SERIAL): cv.string,
-        vol.Required(ATTR_PRICE): vol.Coerce(float),
+        # Taken as text and read by the service itself. A reply that is
+        # not a price is something the automation that asked should hear
+        # about and carry on from — and a script stops dead on a schema
+        # error, whatever its continue_on_error says.
+        vol.Required(ATTR_PRICE): cv.string,
+    }
+)
+
+# Retire a spool (or bring it back) by either of its serials.
+_SET_DISABLED_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+        vol.Required(ATTR_SERIAL): cv.string,
+        vol.Optional(ATTR_DISABLED, default=True): cv.boolean,
+    }
+)
+
+# One backlog line, in the shape the backlog sensor publishes. A line with
+# no id is new and is given one.
+_BACKLOG_ROW_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ID): cv.string,
+        vol.Required("filament"): cv.string,
+        vol.Optional("color_code"): cv.string,
+        vol.Optional("color_name"): cv.string,
+        vol.Optional("quantity"): vol.Coerce(float),
+        vol.Optional("note"): cv.string,
+    },
+    extra=vol.REMOVE_EXTRA,
+)
+
+_WRITE_BACKLOG_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+        vol.Required(ATTR_ROWS): vol.All(cv.ensure_list, [_BACKLOG_ROW_SCHEMA]),
+    }
+)
+
+# Take a spool off a line (the default), or put some on.
+_ADJUST_BACKLOG_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+        vol.Required(ATTR_ID): cv.string,
+        vol.Optional(ATTR_DELTA, default=-1): vol.Coerce(int),
     }
 )
 
@@ -515,6 +594,17 @@ def _async_track_trays(
     if not by_entity:
         return
 
+    # When each piece of news about each spool was last said.
+    said_at: dict[tuple[str, str], float] = {}
+
+    def _worth_saying(kind: str, serial: str) -> bool:
+        """Once per spool and kind of news, however its tray flickers."""
+        key = (kind, serial.lower())
+        if monotonic() - said_at.get(key, float("-inf")) < ANNOUNCE_REPEAT_S:
+            return False
+        said_at[key] = monotonic()
+        return True
+
     @callback
     def _tray_changed(event: Event[EventStateChangedData]) -> None:
         # State-change events also fire on attribute changes, which is exactly
@@ -528,6 +618,24 @@ def _async_track_trays(
         old_state = event.data.get("old_state")
         if new_state is None:
             return
+
+        # A spool running out shows here first: the slot the print was
+        # feeding from reads empty. Announced now, because the tag is gone
+        # from the new state and this is the last moment it can be named.
+        emptied = by_entity.get(event.data["entity_id"])
+        if emptied is not None:
+            ran_out = coordinator.spool_ran_out(emptied, old_state, new_state)
+            # Said once: a tray that flickers between loaded and empty on its
+            # way there would otherwise ask the same question again.
+            if ran_out and _worth_saying(ran_out["type"], ran_out["serial"]):
+                _LOGGER.info(
+                    "The spool in %s ran out mid-print: %s %s (%s)",
+                    ran_out["slot"],
+                    ran_out["filament"],
+                    ran_out["color_name"],
+                    ran_out["serial"],
+                )
+                hass.bus.async_fire(EVENT, ran_out)
 
         # Only a tag_uid that actually changed is a scan. Trays report their
         # remaining percentage and drying state continuously, and re-adding on
@@ -568,9 +676,17 @@ def _async_track_trays(
             entry.async_create_task(hass, _late())
             return
 
+        # Whether the tag appeared in a tray that Home Assistant had sight of.
+        # A printer switched on, or reconnecting, reports every tray afresh:
+        # those tags were there all along, and nothing was loaded.
+        loaded_now = (
+            old_state is not None
+            and str(old_state.state or "").strip().lower() not in DISCONNECTED_STATES
+        )
+
         async def _add() -> None:
             added = await coordinator.async_add_scanned_tag(slot)
-            if added:
+            if added and not added.get("claimed"):
                 _LOGGER.info(
                     "New spool scanned in %s: %s %s (%s) — set its price in the tags card",
                     slot.label,
@@ -603,6 +719,24 @@ def _async_track_trays(
                     slot.label,
                     grams,
                 )
+            # A tag seen for the first time is a new spool — unless it just
+            # paired up, which makes it the other side of one already known.
+            # Said last, so whoever listens finds the library settled.
+            if added and "paired_with" not in (learned or {}):
+                hass.bus.async_fire(EVENT, coordinator.new_spool(slot, serial, added))
+            elif added is None and loaded_now:
+                # A tag the library knows. Worth a word only when it had been
+                # retired: a spool is being loaded under a disabled tag.
+                again = coordinator.disabled_spool_loaded(slot, serial)
+                if again and _worth_saying(again["type"], serial):
+                    _LOGGER.info(
+                        "A disabled spool was loaded in %s: %s %s (%s)",
+                        slot.label,
+                        again["filament"],
+                        again["color_name"],
+                        serial,
+                    )
+                    hass.bus.async_fire(EVENT, again)
 
         entry.async_create_task(hass, _add())
 
@@ -705,12 +839,63 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(str(err)) from err
         return {"written": written}
 
+    def _spool(coordinator: BambuCostsCoordinator, serial: str) -> dict[str, Any]:
+        """The spool a serial belongs to, by name.
+
+        These services are what a notification button or a typed reply
+        ends in, and the person who answered deserves to be told what was
+        done to which spool — so the answer carries the names. Blank for a
+        serial the library does not have.
+        """
+        tag = coordinator.tag_for_serial(serial) or {}
+        return {
+            "filament": tag.get("filament") or "",
+            "color_name": tag.get("color_name") or "",
+        }
+
     async def _set_tag_price(call: ServiceCall) -> ServiceResponse:
         coordinator = _resolve(hass, call)
-        changed = await coordinator.async_set_tag_price(
-            call.data[ATTR_SERIAL], call.data[ATTR_PRICE]
+        try:
+            price = _price(call.data[ATTR_PRICE])
+        except ValueError as err:
+            raise ServiceValidationError(
+                f"'{call.data[ATTR_PRICE]}' is not a price"
+            ) from err
+        changed = await coordinator.async_set_tag_price(call.data[ATTR_SERIAL], price)
+        # The price is given back as it was understood: typed as "7,11 €",
+        # it is worth seeing that 7.11 is what was stored.
+        return {
+            "changed": changed,
+            "price": price,
+            **_spool(coordinator, call.data[ATTR_SERIAL]),
+        }
+
+    async def _set_tag_disabled(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve(hass, call)
+        changed = await coordinator.async_set_tag_disabled(
+            call.data[ATTR_SERIAL], call.data[ATTR_DISABLED]
         )
-        return {"changed": changed}
+        return {"changed": changed, **_spool(coordinator, call.data[ATTR_SERIAL])}
+
+    async def _write_backlog(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve(hass, call)
+        written = await coordinator.async_write_backlog(call.data[ATTR_ROWS])
+        return {"written": written}
+
+    async def _adjust_backlog(call: ServiceCall) -> ServiceResponse:
+        coordinator = _resolve(hass, call)
+        row = await coordinator.async_adjust_backlog(
+            call.data[ATTR_ID], call.data[ATTR_DELTA]
+        )
+        if row is None:
+            raise ServiceValidationError(
+                f"No backlog line '{call.data[ATTR_ID]}' — it may have been deleted"
+            )
+        return {
+            "quantity": row["quantity"],
+            "filament": row["filament"],
+            "color_name": row["color_name"],
+        }
 
     async def _set_external_spool(call: ServiceCall) -> ServiceResponse:
         coordinator = _resolve(hass, call)
@@ -822,6 +1007,27 @@ def _async_register_services(hass: HomeAssistant) -> None:
         SERVICE_SET_TAG_PRICE,
         _set_tag_price,
         schema=_SET_PRICE_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_TAG_DISABLED,
+        _set_tag_disabled,
+        schema=_SET_DISABLED_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_WRITE_BACKLOG,
+        _write_backlog,
+        schema=_WRITE_BACKLOG_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ADJUST_BACKLOG,
+        _adjust_backlog,
+        schema=_ADJUST_BACKLOG_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(

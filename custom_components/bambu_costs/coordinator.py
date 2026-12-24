@@ -50,15 +50,27 @@ from .const import (
     DEFAULT_ELECTRICITY_PRICE,
     DEFAULT_FILAMENT_PRICE,
     EMPTY_TAG_UIDS,
+    EVENT_DISABLED_SPOOL_LOADED,
+    EVENT_NEW_SPOOL,
+    EVENT_SPOOL_RAN_OUT,
     EXTERNAL_TOLERANCE_G,
     MAX_PLAUSIBLE_WATTS,
     NUMBER_DEFS,
     POWER_COST_TOLERANCE,
+    RUNOUT_REMAIN_PCT,
     SLOT_PRICE_PREFIX,
     SLOT_SEPARATOR,
 )
 from .dual_nozzle import EXTRA_TAG_FLAGS, DualNozzleMixin, tray_slots
-from .storage import BambuCostsStore, as_float, distinct_filaments, normalise_colour
+from .storage import (
+    BambuCostsStore,
+    as_float,
+    backlog_matches,
+    count_spools,
+    distinct_filaments,
+    minimal_filament,
+    normalise_colour,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -159,6 +171,9 @@ class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any
         # Jobs have the same read-modify-write hazard: a card save landing
         # while a finished print is being appended must queue, not interleave.
         self._job_write_lock = asyncio.Lock()
+        # And the backlog: a notification button taking a spool off a line
+        # while the card saves the list is the same hazard again.
+        self._backlog_write_lock = asyncio.Lock()
         # Last breakdown that was computed from real per-slot data. Persisted by
         # the breakdown sensor, so a restart mid-print does not lose the split.
         self.last_good: dict[str, Any] | None = None
@@ -444,7 +459,10 @@ class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any
         can be filled in from the tags card instead of having to be typed from
         scratch after the spool is already in use.
 
-        Returns the row that was added, or None when nothing was.
+        Returns the row that was added; the tray's view of the spool, marked
+        ``claimed``, when a row seeded from the cloud inventory took the tag
+        instead; and None when the library already knew the tag or there
+        was no tag to read.
         """
         tray = self.tray_info(slot)
         serial = str(tray.get("tag_uid") or "").strip()
@@ -485,11 +503,251 @@ class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any
                 "Scanned tag %s claimed its inventory-seeded library row", serial
             )
             await self.async_request_refresh()
-            return None
+            # Not a new row, but a spool whose tag is seen for the first
+            # time all the same — the caller tells the two apart by this.
+            return {**tag, "claimed": True}
         if not added:
             return None
         await self.async_request_refresh()
         return tag
+
+    # ── new spools, spools that ran out, and the backlog ────────────────────
+    def backlog_for(
+        self, filament: Any, color_code: Any = "", material: Any = ""
+    ) -> list[dict[str, Any]]:
+        """The backlog lines a spool could have come from, best first."""
+        return backlog_matches(
+            (self.data or {}).get("backlog", []), filament, color_code, material
+        )
+
+    def last_price_of(self, filament: Any, color_code: Any, serial: str = "") -> float:
+        """What the library last paid for this product in this colour.
+
+        A reminder for whoever is asked the price of a new spool, nothing
+        more: the last priced row of the same product and colour, other than
+        the spool itself, with a spool still in use preferred to a retired
+        one. Zero when the library has never priced one.
+        """
+        wanted = minimal_filament(filament).lower()
+        colour = normalise_colour(color_code) if str(color_code or "").strip() else ""
+        own = str(serial or "").strip().lower()
+        best = fallback = 0.0
+        for tag in (self.data or {}).get("tags", []):
+            price = as_float(tag.get("cost_per_kg"))
+            if price <= 0 or not wanted:
+                continue
+            if minimal_filament(tag.get("filament")).lower() != wanted:
+                continue
+            if colour and tag.get("color_code") != colour:
+                continue
+            if own and own in (
+                str(tag.get("serial") or "").strip().lower(),
+                str(tag.get("serial_2") or "").strip().lower(),
+            ):
+                continue
+            if tag.get("disabled"):
+                fallback = price
+            else:
+                best = price
+        return best or fallback
+
+    def new_spool(
+        self, slot: SlotDef, serial: str, scanned: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """What to announce when a spool is loaded for the first time.
+
+        ``scanned`` is what :meth:`async_add_scanned_tag` returned. The
+        library row is preferred when the refresh has already brought it
+        in, because a row seeded from the cloud carries better names than
+        the tray does.
+        """
+        tray = self.tray_info(slot)
+        row = self.tag_for_serial(serial) or scanned or {}
+        filament = (
+            row.get("filament") or tray.get("name") or tray.get("material") or ""
+        )
+        colour = row.get("color_code") or tray.get("color") or ""
+        material = tray.get("material") or ""
+        return {
+            "type": EVENT_NEW_SPOOL,
+            "entry_id": self.entry.entry_id,
+            "slot": slot.label,
+            "serial": serial,
+            "filament": filament,
+            "color_name": row.get("color_name") or "",
+            "color_code": colour,
+            "material": material,
+            "price": as_float(row.get("cost_per_kg")),
+            "last_price": self.last_price_of(filament, colour, serial),
+            "backlog": self.backlog_for(filament, colour, material),
+        }
+
+    def spool_ran_out(
+        self, slot: SlotDef, old_state: Any, new_state: Any
+    ) -> dict[str, Any] | None:
+        """What to announce when a slot's tray changed, if its spool ran out.
+
+        A spool that runs out does it in a recognisable way: the tray was
+        feeding from a tagged spool, a print is running, and now the tray
+        reads empty. That comes minutes before the printer itself says so
+        — the filament still in the tube keeps the print going — and it is
+        the only moment the spool can be named: the new state carries no
+        tag, so the serial is taken from the old one.
+
+        Only a tray that was the active one, or that the AMS had within a
+        few percent of empty, counts. A spool lifted out of a slot the
+        print is not using is neither, and says nothing about being empty.
+        """
+        if not self.print_running or old_state is None or new_state is None:
+            return None
+        new_attrs = new_state.attributes or {}
+        if not (
+            new_attrs.get("empty") is True
+            or str(new_state.state or "").strip().lower() == "empty"
+        ):
+            return None
+        old_attrs = old_state.attributes or {}
+        serial = str(old_attrs.get("tag_uid") or "").strip()
+        if not serial or serial.lower() in EMPTY_TAG_UIDS:
+            return None
+        remain = as_float(old_attrs.get("remain"), -1.0)
+        was_active = bool(old_attrs.get("active"))
+        if not (was_active or 0.0 <= remain <= RUNOUT_REMAIN_PCT):
+            return None
+
+        tag = self.tag_for_serial(serial) or {}
+        filament = tag.get("filament") or old_attrs.get("name") or old_attrs.get("type") or ""
+        colour = tag.get("color_code") or (
+            normalise_colour(old_attrs.get("color")) if old_attrs.get("color") else ""
+        )
+        return {
+            "type": EVENT_SPOOL_RAN_OUT,
+            "entry_id": self.entry.entry_id,
+            "slot": slot.label,
+            "serial": serial,
+            "filament": filament,
+            "color_name": tag.get("color_name") or "",
+            "color_code": colour,
+            # Whether the library knows the spool, and whether it is already
+            # retired: an offer to disable it only makes sense for a known,
+            # enabled one.
+            "known": bool(tag),
+            "disabled": bool(tag.get("disabled")),
+            "job": self._state(CONF_TASK_NAME) or "",
+            # More of the same waiting in the closet, exact lines only.
+            "backlog": [
+                line
+                for line in self.backlog_for(filament, colour, old_attrs.get("type") or "")
+                if line["exact"]
+            ],
+        }
+
+    def disabled_spool_loaded(self, slot: SlotDef, serial: str) -> dict[str, Any] | None:
+        """What to announce when a tag the library has disabled is loaded.
+
+        A third-party spool is often given the tag of the one before it. The
+        library retired that tag with the old spool, so its turning up in a
+        tray usually means a new spool wearing it — to be enabled again, and
+        perhaps bought at another price, which nothing can know but the
+        person holding it.
+
+        None unless the library knows the tag and has the whole spool
+        disabled: a pair with one side still enabled is in use.
+        """
+        wanted = str(serial or "").strip().lower()
+        if not wanted:
+            return None
+        rows = [
+            tag
+            for tag in (self.data or {}).get("tags", [])
+            if wanted
+            in (
+                str(tag.get("serial") or "").strip().lower(),
+                str(tag.get("serial_2") or "").strip().lower(),
+            )
+        ]
+        if not rows or not all(tag.get("disabled") for tag in rows):
+            return None
+        row = rows[0]
+        material = self.tray_info(slot).get("material") or ""
+        return {
+            "type": EVENT_DISABLED_SPOOL_LOADED,
+            "entry_id": self.entry.entry_id,
+            "slot": slot.label,
+            "serial": serial,
+            "filament": row.get("filament") or "",
+            "color_name": row.get("color_name") or "",
+            "color_code": row.get("color_code") or "",
+            "material": material,
+            # What the library still has for the tag: the old spool's price.
+            "price": as_float(row.get("cost_per_kg")),
+            # A new spool under an old tag came from the shelf like any other.
+            "backlog": self.backlog_for(row.get("filament"), row.get("color_code"), material),
+        }
+
+    def library_types(self) -> list[dict[str, Any]]:
+        """The distinct products and colours in the tag library.
+
+        For the backlog card: what a line can be picked from, and how many
+        spools of each are open — a spool counts while any side of it is
+        still enabled.
+        """
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for tag in (self.data or {}).get("tags", []):
+            filament = " ".join(str(tag.get("filament") or "").split())
+            if not filament:
+                continue
+            colour = tag.get("color_code") or ""
+            group = groups.setdefault(
+                (filament.lower(), colour),
+                {
+                    "filament": filament,
+                    "color_code": colour,
+                    "color_name": tag.get("color_name") or "",
+                    "rows": [],
+                },
+            )
+            if not tag.get("disabled"):
+                group["rows"].append(tag)
+        return sorted(
+            (
+                {
+                    "filament": group["filament"],
+                    "color_code": group["color_code"],
+                    "color_name": group["color_name"],
+                    "open": count_spools(group["rows"]),
+                }
+                for group in groups.values()
+            ),
+            key=lambda item: (item["filament"].lower(), item["color_name"].lower()),
+        )
+
+    async def async_write_backlog(self, rows: list[dict[str, Any]]) -> int:
+        async with self._backlog_write_lock:
+            written = await self.hass.async_add_executor_job(
+                self.store.write_backlog, rows
+            )
+        await self.async_request_refresh()
+        return written
+
+    async def async_adjust_backlog(self, item_id: str, delta: int) -> dict[str, Any] | None:
+        """Add to (or take from) one backlog line; None for an unknown line."""
+        async with self._backlog_write_lock:
+            row = await self.hass.async_add_executor_job(
+                self.store.adjust_backlog, item_id, delta
+            )
+        if row is not None:
+            await self.async_request_refresh()
+        return row
+
+    async def async_set_tag_disabled(self, serial: str, disabled: bool = True) -> int:
+        async with self._tag_write_lock:
+            changed = await self.hass.async_add_executor_job(
+                self.store.set_tag_disabled, serial, disabled
+            )
+        if changed:
+            await self.async_request_refresh()
+        return changed
 
     # ── the cloud filament inventory ─────────────────────────────────────────
     def _inventory_spools(self) -> list[dict[str, Any]]:
@@ -1705,6 +1963,7 @@ class BambuCostsCoordinator(DualNozzleMixin, DataUpdateCoordinator[dict[str, Any
                 # sensor's state — the two part ways past 200 jobs.
                 "jobs": self.store.read_jobs(),
                 "jobs_total": self.store.count_jobs(),
+                "backlog": self.store.read_backlog(),
             }
 
         return await self.hass.async_add_executor_job(_load)

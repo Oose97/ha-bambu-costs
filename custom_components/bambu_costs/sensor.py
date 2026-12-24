@@ -88,6 +88,7 @@ async def async_setup_entry(
             SpoolCountSensor(coordinator, "active_spools", "Active spools", active_only=True),
             JobLogSensor(coordinator),
             CurrentJobSensor(coordinator),
+            BacklogSensor(coordinator),
         ]
     )
 
@@ -561,6 +562,35 @@ class SpoolCountSensor(BambuCostsSensor):
         if self._active_only:
             tags = [t for t in tags if not t.get("disabled")]
         return count_spools(tags)
+
+
+class BacklogSensor(BambuCostsSensor):
+    """The spools bought and not opened yet. State is how many there are."""
+
+    # No state_class, for the same reason as the tag library.
+    _attr_icon = "mdi:archive-outline"
+
+    def __init__(self, coordinator: BambuCostsCoordinator) -> None:
+        super().__init__(coordinator, "filament_backlog", "Filament backlog")
+
+    @property
+    def native_value(self) -> int:
+        return sum(row["quantity"] for row in self.coordinator.data.get("backlog", []))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        backlog = self.coordinator.data.get("backlog", [])
+        return {
+            "data": backlog,
+            # The owning config entry, passed back on every service call —
+            # see the tag library.
+            "entry_id": self.coordinator.entry.entry_id,
+            # Lines that still have a spool: the number of types in stock.
+            "types": sum(1 for row in backlog if row["quantity"] > 0),
+            # What the tag library holds, for the card's picker and its
+            # "open" counts.
+            "library_types": self.coordinator.library_types(),
+        }
 
 
 class JobLogSensor(BambuCostsSensor):

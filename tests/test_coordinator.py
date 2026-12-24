@@ -1274,3 +1274,203 @@ def test_tag_for_serial_matches_either_side():
     assert c.tag_for_serial("AAA")["cost_per_kg"] == 13.22
     assert c.tag_for_serial("CCC") is None
     assert c.tag_for_serial(None) is None
+
+
+# ── spools that run out, and spools seen for the first time ──────────────────
+def _tray(state, **attrs):
+    return SimpleNamespace(state=state, attributes=attrs)
+
+
+_FED = dict(tag_uid="AAA1", remain=1, active=True, name="Bambu PETG Matte",
+            type="PETG", color="#FFFFFFFF", empty=False)
+_GONE = dict(tag_uid="", remain=-1, active=False, empty=True)
+
+
+def _stocked():
+    """A print running from HT A, a small library, and two lines in the closet."""
+    from custom_components.bambu_costs.coordinator import SlotDef
+
+    def row(serial, other="", price=7.11, colour=("#FFFFFF", "White (30106)"), disabled=False):
+        return {"filament": "Bambu PETG Matte", "color_code": colour[0], "color_name": colour[1],
+                "serial": serial, "serial_2": other, "cost_per_kg": price, "disabled": disabled}
+
+    c = make()
+    c._saw_print_start = True
+    c.data = {
+        "tags": [
+            row("AAA1", "AAA2"),
+            row("AAA2", "AAA1"),
+            row("OLD1", price=6.69, disabled=True),
+            row("BLK1", price=9.0, colour=("#000000", "Black (30101)")),
+        ],
+        "backlog": [
+            {"id": "white", "filament": "Bambu PETG Matte", "color_code": "#FFFFFF",
+             "color_name": "White", "quantity": 2, "note": ""},
+            {"id": "sunlu", "filament": "SUNLU PETG Basic", "color_code": "#FFFFFF",
+             "color_name": "White", "quantity": 1, "note": ""},
+        ],
+    }
+    return c, SlotDef("AMS HT 1", "HT A", "sensor.ht_a")
+
+
+def test_a_spool_running_out_is_told_from_its_tray_going_empty():
+    c, slot = _stocked()
+    said = c.spool_ran_out(slot, _tray("Bambu PETG Matte", **_FED), _tray("Empty", **_GONE))
+    assert (said["type"], said["slot"], said["serial"]) == ("spool_ran_out", "HT A", "AAA1"), \
+        "named from the old state: the new one has no tag left"
+    assert (said["filament"], said["color_name"], said["color_code"]) == \
+        ("Bambu PETG Matte", "White (30106)", "#FFFFFF")
+    assert said["known"] is True and said["disabled"] is False and said["job"] == "Job"
+    assert [(b["id"], b["quantity"]) for b in said["backlog"]] == [("white", 2)], \
+        "more of the same in the closet: only lines that are certainly this type"
+
+    # Not a run-out: no print, a tray that is not empty, nothing that was loaded.
+    c._saw_print_start = False
+    assert c.spool_ran_out(slot, _tray("x", **_FED), _tray("Empty", **_GONE)) is None
+    c._saw_print_start = True
+    assert c.spool_ran_out(slot, _tray("x", **_FED), _tray("?", tag_uid="", empty=False)) is None
+    assert c.spool_ran_out(slot, _tray("Empty", **_GONE), _tray("Empty", **_GONE)) is None
+    assert c.spool_ran_out(slot, _tray("unavailable"), _tray("Empty", **_GONE)) is None
+    assert c.spool_ran_out(slot, None, _tray("Empty", **_GONE)) is None
+
+
+def test_a_spool_lifted_out_of_an_idle_slot_did_not_run_out():
+    c, slot = _stocked()
+    idle = dict(_FED, active=False, remain=40)
+    assert c.spool_ran_out(slot, _tray("x", **idle), _tray("Empty", **_GONE)) is None
+    # Nearly empty by the AMS's own count is enough, feeding or not...
+    assert c.spool_ran_out(slot, _tray("x", **dict(idle, remain=3)), _tray("Empty", **_GONE))
+    # ...and so is feeding, whatever the count says.
+    assert c.spool_ran_out(slot, _tray("x", **dict(_FED, remain=-1)), _tray("Empty", **_GONE))
+    # A tray that reads Empty without the flag is believed too.
+    assert c.spool_ran_out(slot, _tray("x", **_FED), _tray("Empty", tag_uid=""))
+
+
+def test_a_spool_the_library_does_not_know_still_runs_out():
+    c, slot = _stocked()
+    said = c.spool_ran_out(
+        slot, _tray("x", **dict(_FED, tag_uid="ZZZ9")), _tray("Empty", **_GONE))
+    assert said["known"] is False, "nothing to disable, but still worth saying"
+    assert (said["filament"], said["color_code"]) == ("Bambu PETG Matte", "#FFFFFF"), \
+        "what the tray said it was"
+    # One already retired says so, so nobody is asked to retire it again.
+    c.data["tags"][0]["disabled"] = True
+    assert c.spool_ran_out(slot, _tray("x", **_FED), _tray("Empty", **_GONE))["disabled"] is True
+
+
+def test_a_new_spool_says_what_is_known_about_it():
+    c, slot = _stocked()
+    c.tray_info = lambda s: {"name": "Bambu PETG Matte", "material": "PETG", "color": "#FFFFFF"}
+    added = {"filament": "Bambu PETG Matte", "color_code": "#FFFFFF",
+             "color_name": "White (30106)", "serial": "NEW1", "cost_per_kg": 0.0}
+    said = c.new_spool(slot, "NEW1", added)
+    assert (said["type"], said["slot"], said["serial"]) == ("new_spool", "HT A", "NEW1")
+    assert (said["filament"], said["color_name"], said["material"]) == \
+        ("Bambu PETG Matte", "White (30106)", "PETG")
+    assert said["price"] == 0.0, "a scanned spool has no price yet: that is what is asked for"
+    assert said["last_price"] == 7.11, "a spool in use, not the retired one's price"
+    assert [(b["id"], b["exact"]) for b in said["backlog"]] == [("white", True)]
+
+    # The library row, once the refresh has brought it in, speaks for the spool.
+    c.data["tags"].append({"filament": "SUNLU PETG Basic", "color_name": "White",
+                           "color_code": "#FFFFFF", "serial": "NEW1", "serial_2": "",
+                           "cost_per_kg": 12.0, "disabled": False})
+    said = c.new_spool(slot, "NEW1", added)
+    assert (said["filament"], said["price"]) == ("SUNLU PETG Basic", 12.0)
+    assert [(b["id"], b["exact"]) for b in said["backlog"]] == [("sunlu", True)]
+    assert said["last_price"] == 0.0, "its own row is not a price paid before"
+
+    # A cloned tag names the product it was cloned from: guesses, closest first.
+    c.data["tags"].pop()
+    c.tray_info = lambda s: {"name": "Bambu PETG Basic", "material": "PETG", "color": "#FFFFFF"}
+    said = c.new_spool(slot, "NEW2", {"filament": "Bambu PETG Basic", "color_code": "#FFFFFF"})
+    assert [(b["id"], b["exact"]) for b in said["backlog"]] == [("sunlu", False), ("white", False)]
+
+
+def test_the_last_price_never_comes_from_the_spool_itself():
+    c, _slot = _stocked()
+    assert c.last_price_of("Bambu PETG Matte", "#FFFFFF", "AAA2") == 6.69, \
+        "its other tag is the same spool, so only the retired one is left"
+    assert c.last_price_of("PETG Matte", "#000000") == 9.0, "the brand is not part of the product"
+    assert c.last_price_of("Bambu PETG Matte", "#00FF00") == 0.0
+    assert c.last_price_of("", "#FFFFFF") == 0.0
+
+
+def test_the_library_is_summed_up_by_type():
+    c, _slot = _stocked()
+    assert c.library_types() == [
+        {"filament": "Bambu PETG Matte", "color_code": "#000000",
+         "color_name": "Black (30101)", "open": 1},
+        {"filament": "Bambu PETG Matte", "color_code": "#FFFFFF",
+         "color_name": "White (30106)", "open": 1},
+    ], "a pair is one spool, and a retired spool is not open"
+
+
+def test_backlog_changes_go_through_the_store():
+    import asyncio
+
+    c = make()
+    calls = []
+
+    class Store:
+        def write_backlog(self, rows):
+            calls.append(("write", rows))
+            return len(rows)
+
+        def adjust_backlog(self, item_id, delta):
+            calls.append(("adjust", item_id, delta))
+            return {"id": item_id, "quantity": 1} if item_id == "x" else None
+
+        def set_tag_disabled(self, serial, disabled):
+            calls.append(("disable", serial, disabled))
+            return 2
+
+    async def _exec(fn, *args):
+        return fn(*args)
+
+    async def _refresh():
+        calls.append("refresh")
+
+    c.store = Store()
+    c._backlog_write_lock = asyncio.Lock()
+    c._tag_write_lock = asyncio.Lock()
+    c.hass.async_add_executor_job = _exec
+    c.async_request_refresh = _refresh
+    assert _run(c.async_write_backlog([{"filament": "A"}])) == 1
+    assert _run(c.async_adjust_backlog("x", -1)) == {"id": "x", "quantity": 1}
+    assert _run(c.async_adjust_backlog("gone", -1)) is None, "an unknown line refreshes nothing"
+    assert _run(c.async_set_tag_disabled("AAA", True)) == 2
+    assert calls == [
+        ("write", [{"filament": "A"}]), "refresh",
+        ("adjust", "x", -1), "refresh",
+        ("adjust", "gone", -1),
+        ("disable", "AAA", True), "refresh",
+    ]
+
+
+def test_a_retired_spool_loaded_again_is_worth_a_word():
+    c, slot = _stocked()
+    c.tray_info = lambda s: {"material": "PETG"}
+    said = c.disabled_spool_loaded(slot, "old1")
+    assert (said["type"], said["slot"], said["serial"]) == ("disabled_spool_loaded", "HT A", "old1")
+    assert (said["filament"], said["color_name"], said["color_code"], said["material"]) == \
+        ("Bambu PETG Matte", "White (30106)", "#FFFFFF", "PETG")
+    assert said["price"] == 6.69, "what the library still has: the old spool's price"
+    assert [(b["id"], b["exact"]) for b in said["backlog"]] == [("white", True)], \
+        "a new spool under an old tag came off the shelf like any other"
+
+    # A spool in use is loaded without a word, and so is one the library never saw.
+    assert c.disabled_spool_loaded(slot, "BLK1") is None
+    assert c.disabled_spool_loaded(slot, "NOPE") is None
+    assert c.disabled_spool_loaded(slot, "") is None
+
+
+def test_a_pair_is_retired_only_when_both_sides_are():
+    c, slot = _stocked()
+    c.tray_info = lambda s: {}
+    assert c.disabled_spool_loaded(slot, "AAA2") is None
+    c.data["tags"][0]["disabled"] = True
+    assert c.disabled_spool_loaded(slot, "AAA2") is None, "one side still enabled: in use"
+    c.data["tags"][1]["disabled"] = True
+    said = c.disabled_spool_loaded(slot, "AAA2")
+    assert said and said["price"] == 7.11 and said["material"] == ""
